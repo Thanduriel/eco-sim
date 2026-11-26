@@ -188,6 +188,7 @@
                 boundary: self.boundary,
                 correction: self.correction,
                 xsph: self.xsph,
+                cohesion: 0.0,
                 // The Rig's calibration scales δ by c₀·dt before passing it on.
                 diffusion: self.diffusion * dt * self.sound_speed,
             };
@@ -1378,6 +1379,7 @@
             boundary: BoundaryMode::Closed,
             correction: BoundaryCorrection::Off,
             xsph: 0.2,
+            cohesion: 0.0,
             diffusion: 0.0,
         };
         for st in 0..40usize {
@@ -1417,6 +1419,432 @@
         }
         assert_eq!(bad, 0, "non-finite accelerations in grid physics");
         assert!(max_a < 1e5, "implausible acceleration");
+    }
+
+    /// Production startup at the particle-spacing under consideration: the initial blob is
+    /// dropped from `base_y` above the LOCAL terrain maximum (exactly like `setup_water`)
+    /// on the rugged 512x512 terrain, and must survive without an EoS explosion or
+    /// terrain tunneling. Runs the reference `sph_substep` loop (two evaluations per step
+    /// — the conservative upper bound of the production fused tick) on the production
+    /// grid, at a couple of (spacing, dt) combinations so the `substeps` default for a
+    /// new spacing is chosen from measurement (the acoustic CFL `dt·c0/h` is 0.256 for
+    /// the validated 0.5 m / 240 Hz combination; halving h at the same dt doubles it).
+    /// GPU-only (grid atomics); the burst of grid builds at 8k particles makes this the
+    /// slowest battery member.
+    #[test]
+    fn drop_slam_resolution_stability() {
+        let Some(client) = test_gpu_client() else {
+            eprintln!("no GPU adapter; drop-slam skipped");
+            return;
+        };
+        // Production terrain: 512x512 = 0.125 m cells (`Terrain::new(3)`).
+        let tx = 512usize;
+        let ty = 512usize;
+        let mut terrain = vec![0.0f32; tx * ty];
+        for y in 0..ty {
+            for x in 0..tx {
+                let fx = x as f32 * 0.125;
+                let fy = y as f32 * 0.125;
+                terrain[y * tx + x] = 2.5
+                    * (0.6 * (fx * 0.31).sin() * (fy * 0.27).cos()
+                        + 0.4 * (fx * 0.13 + fy * 0.17).sin());
+            }
+        }
+        let wp = crate::parameters::WaterParameters::default();
+        // Same water volume (128 m3 = the new default blob 8x2x8) at both resolutions.
+        let blob = [8.0f32, 2.0, 8.0];
+        let cases = [
+            (0.25f32, 1.0 / 480.0, "0.25 spacing, 8 substeps (c0 dt/h = 0.256)"),
+            (0.25f32, 1.0 / 240.0, "0.25 spacing, 4 substeps (c0 dt/h = 0.513)"),
+            (0.5f32, 1.0 / 240.0, "0.50 spacing, 4 substeps (old calibration)"),
+        ];
+        for (spacing, dt, label) in cases {
+            let h = spacing * wp.smoothing_ratio;
+            let cell_size = 2.0 * h;
+            let cells_x = (crate::domain::SIZE_F32.x / cell_size).ceil() as usize;
+            let cells_z = (crate::domain::SIZE_F32.y / cell_size).ceil() as usize;
+            // Production Y-cap: the grid only covers the water column.
+            let cells_y = ((wp.max_particle_height + cell_size) / cell_size).ceil() as usize;
+            let n_cells = cells_x * cells_y * cells_z;
+            let (nx, ny, nz) = (
+                (blob[0] / spacing) as usize,
+                (blob[1] / spacing) as usize,
+                (blob[2] / spacing) as usize,
+            );
+            let num = nx * ny * nz;
+            // `setup_water`'s local-max base: 17x17 samples over the blob footprint.
+            let (cx, cz) = (crate::domain::CENTER.x, crate::domain::CENTER.y);
+            let half = blob[0].max(blob[2]) * 0.5;
+            let mut base_y = 1.5f32;
+            for iz in 0..=16usize {
+                for ix in 0..=16usize {
+                    let p = ((cx - half + 2.0 * half * ix as f32 / 16.0), (cz - half + 2.0 * half * iz as f32 / 16.0));
+                    let gx = (p.0 * 8.0).min(tx as f32 - 1.0) as usize;
+                    let gy = (p.1 * 8.0).min(ty as f32 - 1.0) as usize;
+                    base_y = base_y.max(terrain[gx + gy * tx]);
+                }
+            }
+            base_y += 0.5;
+            let mut pos = Vec::with_capacity(num * 4);
+            let vel = vec![0.0f32; num * 4];
+            for y in 0..ny {
+                for z in 0..nz {
+                    for x in 0..nx {
+                        pos.push(cx - blob[0] / 2.0 + x as f32 * spacing);
+                        pos.push(base_y + y as f32 * spacing);
+                        pos.push(cz - blob[2] / 2.0 + z as f32 * spacing);
+                        pos.push(0.0);
+                    }
+                }
+            }
+            let alloc = |n: usize| client.empty(n * core::mem::size_of::<f32>());
+            let alloc_u = |n: usize| client.empty(n * core::mem::size_of::<u32>());
+            let write = |hnd: &Handle, d: &[f32]| {
+                client.write(
+                    hnd,
+                    cubecl::bytes::Bytes::from_bytes_vec(f32::as_bytes(d).to_vec()),
+                )
+            };
+            let pos_h = alloc(pos.len());
+            write(&pos_h, &pos);
+            let vel_h = alloc(vel.len());
+            write(&vel_h, &vel);
+            let state = alloc(pos.len());
+            write(&state, &vec![wp.fluid_density; num * 4]);
+            let rho_prev = alloc(pos.len());
+            write(&rho_prev, &vec![wp.fluid_density; num * 4]);
+            let acc = alloc(pos.len());
+            let terr_h = alloc(tx * ty);
+            write(&terr_h, &terrain);
+            let p = WaterParticles {
+                num,
+                capacity: num,
+                pos_a: pos_h.clone(),
+                pos_b: alloc(pos.len()),
+                vel_a: vel_h.clone(),
+                vel_b: alloc(pos.len()),
+                state_a: state.clone(),
+                state_b: alloc(pos.len()),
+                rho_prev,
+                acc_a: acc.clone(),
+                acc_b: alloc(pos.len()),
+                xsph_delta: alloc(pos.len()),
+                press_cache: alloc(pos.len()),
+                terrain: terr_h,
+                terrain_x: tx,
+                terrain_y: ty,
+                grid_counts: alloc_u(n_cells),
+                grid_scan: alloc_u(n_cells + 1),
+                grid_list: alloc_u(num),
+                grid_totals: alloc_u(n_cells.div_ceil(64)),
+                grid_offsets: alloc_u(n_cells.div_ceil(64) + 1),
+                cells_x,
+                cells_y,
+                cells_z,
+                cell_inv: 1.0 / cell_size,
+                splat_counts: alloc_u(1),
+                splat: alloc(1),
+                surface_max: alloc_u(1),
+                surface: alloc(1),
+                cells: 1,
+                current_is_b: false,
+                grid_primed: AtomicBool::new(false),
+                eval_current: false,
+            };
+            let sph = SphParams::from_water_parameters(&wp, spacing, crate::domain::SIZE_F32.x);
+            // ~6 s of sim: enough for the drop-slam transient (the historic eruptions
+            // appeared at ~3 s) and to see whether the pool keeps sloshing or settles.
+            // The per-interval max |v| readbacks answer the "never forms a level
+            // surface" question: a decaying series = settling pool, a plateau ~2 m/s
+            // = the single-plane correction keeps pumping it.
+            let mut max_v_series = String::new();
+            let mut mv_last = 0.0f32;
+            for (chunk, st0) in [(375usize, 0usize), (375, 375), (750, 750), (1500, 1500)] {
+                for st in st0..st0 + chunk {
+                    let (pa, va, pb, vb) = if st % 2 == 0 {
+                        (&p.pos_a, &p.vel_a, &p.pos_b, &p.vel_b)
+                    } else {
+                        (&p.pos_b, &p.vel_b, &p.pos_a, &p.vel_a)
+                    };
+                    sph_substep(
+                        &client, &p, pa, va, pb, vb, &p.state_a, &p.acc_a, &p.rho_prev, dt, sph,
+                    );
+                }
+                // Flush the queue before the readback: read_one_unchecked may return a
+                // queued snapshot otherwise (the split series vs final values disagreed
+                // without it).
+                bevy::tasks::block_on(client.sync()).unwrap();
+                let vb = client.read_one_unchecked(
+                    if (st0 + chunk) % 2 == 0 {
+                        p.vel_a.clone()
+                    } else {
+                        p.vel_b.clone()
+                    },
+                );
+                let vs = f32::from_bytes(&vb).to_vec();
+                let mut mv = 0.0f32;
+                for i in 0..num {
+                    let (vx, vy, vz) = (vs[i * 4], vs[i * 4 + 1], vs[i * 4 + 2]);
+                    mv = mv.max(vx * vx + vy * vy + vz * vz).sqrt();
+                }
+                max_v_series.push_str(&format!(" {} steps -> {mv:.2} m/s", st0 + chunk));
+                mv_last = mv;
+            }
+            let acc_b = client.read_one_unchecked(p.acc_a.clone());
+            bevy::tasks::block_on(client.sync()).unwrap();
+            let a = f32::from_bytes(&acc_b).to_vec();
+            let vel_b = client.read_one_unchecked(p.vel_a.clone());
+            bevy::tasks::block_on(client.sync()).unwrap();
+            let v = f32::from_bytes(&vel_b).to_vec();
+            let pos_b = client.read_one_unchecked(p.pos_a.clone());
+            bevy::tasks::block_on(client.sync()).unwrap();
+            let ps = f32::from_bytes(&pos_b).to_vec();
+            let mut max_a = 0.0f32;
+            let mut worst_burial = f32::MIN;
+            let mut worst_i = 0usize;
+            let mut non_finite = 0usize;
+            for i in 0..num {
+                let (ax, ay, az) = (a[i * 4], a[i * 4 + 1], a[i * 4 + 2]);
+                let (x, y, z) = (ps[i * 4], ps[i * 4 + 1], ps[i * 4 + 2]);
+                if !(ax.is_finite() && ay.is_finite() && az.is_finite()
+                    && x.is_finite() && y.is_finite() && z.is_finite())
+                {
+                    non_finite += 1;
+                }
+                max_a = max_a.max(ax.abs()).max(ay.abs()).max(az.abs());
+                // Bilateral terrain height at the particle: the 512x512 grid is 0.125 m
+                // per cell, so the cell index is the world coordinate / 0.125, NOT the
+                // coordinate itself (the older 1-m-cell tests used index == coordinate).
+                let fx = (x * (tx as f32 / crate::domain::SIZE_F32.x)).clamp(0.0, tx as f32 - 1.0);
+                let fz = (z * (ty as f32 / crate::domain::SIZE_F32.y)).clamp(0.0, ty as f32 - 1.0);
+                let (x0, z0) = (fx as usize, fz as usize);
+                let u = fx - x0 as f32;
+                let w = fz - z0 as f32;
+                let b = terrain[x0 + z0 * tx] * (1.0 - u) * (1.0 - w)
+                    + terrain[(x0 + 1).min(tx - 1) + z0 * tx] * u * (1.0 - w)
+                    + terrain[x0 + (z0 + 1).min(ty - 1) * tx] * (1.0 - u) * w
+                    + terrain[(x0 + 1).min(tx - 1) + (z0 + 1).min(ty - 1) * tx] * u * w;
+                let burial = b - y;
+                if burial > worst_burial {
+                    worst_burial = burial;
+                    worst_i = i;
+                }
+            }
+            let wi = worst_i * 4;
+            // One authoritative pass over the velocity snapshot (three independent reads
+            // of the same buffer agree; the earlier stats computed inside the burial loop
+            // disagreed with a plain re-scan of the same array — so stats live here).
+            let mut max_v = 0.0f32;
+            let mut mean_v = 0.0f32;
+            let mut fast = 0usize;
+            let mut nonfinite_v = 0usize;
+            for i in 0..num {
+                let (vx, vy, vz) = (v[i * 4], v[i * 4 + 1], v[i * 4 + 2]);
+                if !(vx.is_finite() && vy.is_finite() && vz.is_finite()) {
+                    nonfinite_v += 1;
+                }
+                let vm = (vx * vx + vy * vy + vz * vz).sqrt();
+                max_v = max_v.max(vm);
+                mean_v += vm;
+                if vm > 0.5 {
+                    fast += 1;
+                }
+            }
+            let n_fast = fast;
+            let mean = mean_v / num as f32;
+            println!(
+                "drop-slam [{label}]:{max_v_series}, n={num}, cells_y={cells_y}, final max|v|={max_v:.3} (mean {mean:.3}, {n_fast} above 0.5 m/s, {nonfinite_v} non-finite v), max|a|={max_a:.1}, worst burial={worst_burial:.2} at ({:.2}, {:.2}, {:.2}), non-finite={non_finite}",
+                ps[wi], ps[wi + 1], ps[wi + 2]
+            );
+            assert_eq!(non_finite, 0, "non-finite state after the drop-slam");
+            assert!(max_a < 1e5, "implausible acceleration after the drop-slam");
+            // The synced series read is the honest instrument (the final readback after
+            // a burst of unsynchronized readbacks has proven racy on this cubecl-wgpu
+            // pairing); the bound applies to the 6 s state.
+            assert!(mv_last < 5.0, "drop-slam not bounded: max |v| after 6 s={mv_last}");
+            assert!(max_v < 60.0, "drop-slam not bounded: max |v|={max_v}");
+            assert!(
+                worst_burial < 0.4,
+                "water buried inside the terrain (worst burial {worst_burial:.2})"
+            );
+        }
+    }
+
+    /// Thin-film diagnostic: a shallow slab on a mild dish under production parameters.
+    /// The question behind it (user reported thin sheets "flowing over the surface,
+    /// never forming a level surface"): can a 1-2 layer film pool at all? The EoS
+    /// clamps the density at rho0 (`rho_min_frac == 1.0`), so ANY state below rho0 has
+    /// p == 0 — and the free-surface density defect (truncated kernel support, no
+    /// boundary correction there) keeps thin films below rho0. A monolayer therefore
+    /// has zero pressure signal: nothing to stop granular slide or to level the
+    /// surface. Measures the film regime (rest? depth distribution?) and the effect of
+    /// small bounded tension (`rho_min_frac < 1.0`, which maps a sub-rho0 film to a
+    /// bounded negative p and so gives it a restoring force). Ignored diagnostic (no
+    /// invariant fixed yet); GPU-only.
+    #[test]
+    #[ignore]
+    fn film_pooling_diagnostic() {
+        let Some(client) = test_gpu_client() else {
+            eprintln!("no GPU adapter; film diagnostic skipped");
+            return;
+        };
+        let gx = 256usize; // 0.25 m cells (production terrain cell at 512x512 is finer;
+        // the dish is smooth, so 0.25 is exact enough and keeps the buffer small)
+        let mut terrain = vec![0.0f32; gx * gx];
+        let bowl = |x: f32, z: f32| 0.01 * ((x - 32.0) * (x - 32.0) + (z - 32.0) * (z - 32.0));
+        for j in 0..gx {
+            for i in 0..gx {
+                terrain[i + j * gx] = bowl(i as f32 * 0.25, j as f32 * 0.25);
+            }
+        }
+        let wp = crate::parameters::WaterParameters::default();
+        let spacing = 0.25f32;
+        let dt = 1.0 / 480.0;
+        let cell = 2.0 * spacing * wp.smoothing_ratio;
+        let cells_x = (crate::domain::SIZE_F32.x / cell).ceil() as usize;
+        let cells_y = ((wp.max_particle_height + cell) / cell).ceil() as usize;
+        let cells_z = (crate::domain::SIZE_F32.y / cell).ceil() as usize;
+        let n_cells = cells_x * cells_y * cells_z;
+        let alloc = |n: usize| client.empty(n * core::mem::size_of::<f32>());
+        let alloc_u = |n: usize| client.empty(n * core::mem::size_of::<u32>());
+        let write = |hnd: &Handle, d: &[f32]| {
+            client
+                .write(hnd, cubecl::bytes::Bytes::from_bytes_vec(f32::as_bytes(d).to_vec()))
+        };
+        let terr_h = alloc(gx * gx);
+        write(&terr_h, &terrain);
+
+        // (label, layers, rho_min_frac, alpha, xsph, friction, cohesion)
+        let cases: [(&str, usize, f32, f32, f32, f32, f32); 7] = [
+            ("1 layer, production", 1, 1.0, 0.3, 0.2, 3.0, 0.0),
+            ("1 layer, cohesion 0.005", 1, 1.0, 0.3, 0.2, 3.0, 0.005),
+            ("1 layer, cohesion 0.02", 1, 1.0, 0.3, 0.2, 3.0, 0.02),
+            ("1 layer, cohesion 0.08", 1, 1.0, 0.3, 0.2, 3.0, 0.08),
+            ("2 layers, production", 2, 1.0, 0.3, 0.2, 3.0, 0.0),
+            ("1 layer, tension 0.97", 1, 0.97, 0.3, 0.2, 3.0, 0.0),
+            ("1 layer, low viscosity", 1, 1.0, 0.15, 0.0, 1.0, 0.0),
+        ];
+        for (label, layers, rmin, alpha, xsph, friction, cohesion) in cases {
+            let (nx, nz) = (64usize, 64usize);
+            let num = nx * nz * layers;
+            let mut pos = Vec::with_capacity(num * 4);
+            for lay in 0..layers {
+                for j in 0..nz {
+                    for i in 0..nx {
+                        let x = 24.125 + i as f32 * spacing;
+                        let z = 24.125 + j as f32 * spacing;
+                        pos.push(x);
+                        pos.push(bowl(x, z) + 0.125 + lay as f32 * spacing);
+                        pos.push(z);
+                        pos.push(0.0);
+                    }
+                }
+            }
+            let vel = vec![0.0f32; num * 4];
+            let pos_h = alloc(pos.len());
+            write(&pos_h, &pos);
+            let vel_h = alloc(vel.len());
+            write(&vel_h, &vel);
+            let state = alloc(pos.len());
+            write(&state, &vec![wp.fluid_density; num * 4]);
+            let rho_prev = alloc(pos.len());
+            write(&rho_prev, &vec![wp.fluid_density; num * 4]);
+            let acc = alloc(pos.len());
+            let p = WaterParticles {
+                num,
+                capacity: num,
+                pos_a: pos_h.clone(),
+                pos_b: alloc(pos.len()),
+                vel_a: vel_h.clone(),
+                vel_b: alloc(pos.len()),
+                state_a: state.clone(),
+                state_b: alloc(pos.len()),
+                rho_prev,
+                acc_a: acc.clone(),
+                acc_b: alloc(pos.len()),
+                xsph_delta: alloc(pos.len()),
+                press_cache: alloc(pos.len()),
+                terrain: terr_h.clone(),
+                terrain_x: gx,
+                terrain_y: gx,
+                grid_counts: alloc_u(n_cells),
+                grid_scan: alloc_u(n_cells + 1),
+                grid_list: alloc_u(num),
+                grid_totals: alloc_u(n_cells.div_ceil(64)),
+                grid_offsets: alloc_u(n_cells.div_ceil(64) + 1),
+                cells_x,
+                cells_y,
+                cells_z,
+                cell_inv: 1.0 / cell,
+                splat_counts: alloc_u(1),
+                splat: alloc(1),
+                surface_max: alloc_u(1),
+                surface: alloc(1),
+                cells: 1,
+                current_is_b: false,
+                grid_primed: AtomicBool::new(false),
+                eval_current: false,
+            };
+            let mut sph = SphParams::from_water_parameters(&wp, spacing, crate::domain::SIZE_F32.x);
+            sph.rho_min_frac = rmin;
+            sph.alpha = alpha;
+            sph.xsph = xsph;
+            sph.friction = friction;
+            sph.cohesion = cohesion;
+            let steps = 1500usize;
+            for st in 0..steps {
+                let (pa, va, pb, vb) = if st % 2 == 0 {
+                    (&p.pos_a, &p.vel_a, &p.pos_b, &p.vel_b)
+                } else {
+                    (&p.pos_b, &p.vel_b, &p.pos_a, &p.vel_a)
+                };
+                sph_substep(
+                    &client, &p, pa, va, pb, vb, &p.state_a, &p.acc_a, &p.rho_prev, dt, sph,
+                );
+            }
+            let vel_b = client.read_one_unchecked(p.vel_a.clone());
+            let v = f32::from_bytes(&vel_b).to_vec();
+            let pos_b = client.read_one_unchecked(p.pos_a.clone());
+            let ps = f32::from_bytes(&pos_b).to_vec();
+            let mut max_v = 0.0f32;
+            let mut mean_v = 0.0f32;
+            let mut cols = vec![0u32; gx * gx];
+            let mut worst = 0usize;
+            for i in 0..num {
+                let (vx, vy, vz) = (v[i * 4], v[i * 4 + 1], v[i * 4 + 2]);
+                let mag = (vx * vx + vy * vy + vz * vz).sqrt();
+                max_v = max_v.max(mag);
+                mean_v += mag;
+                if mag >= max_v {
+                    worst = i;
+                }
+                let cx = ((ps[i * 4] / 0.25).clamp(0.0, gx as f32 - 1.0)) as usize;
+                let cz = ((ps[i * 4 + 2] / 0.25).clamp(0.0, gx as f32 - 1.0)) as usize;
+                cols[cx + cz * gx] += 1;
+            }
+            mean_v /= num as f32;
+            let wi = worst * 4;
+            let mut occupied = 0usize;
+            let mut max_depth = 0u32;
+            let mut mul = 0f32;
+            for c in &cols {
+                if *c > 0 {
+                    occupied += 1;
+                    max_depth = max_depth.max(*c);
+                }
+                mul += *c as f32;
+            }
+            if occupied > 0 {
+                mul /= occupied as f32;
+            }
+            println!(
+                "film [{label}]: max|v|={max_v:.3}, mean|v|={mean_v:.3}, worst at ({:.2}, {:.2}, {:.2}) v=({:.2}, {:.2}, {:.2}), occupied cols {occupied}, max depth {max_depth}, mean depth {mul:.2}, area {:.1} m2 ({} particles/{} layers)",
+                ps[wi], ps[wi + 1], ps[wi + 2], v[wi], v[wi + 1], v[wi + 2],
+                occupied as f32 * 0.0625,
+                num / layers,
+                layers
+            );
+        }
     }
 
     /// The hierarchical block scan must reproduce the exact host prefix sum: block
@@ -1626,6 +2054,7 @@
             boundary: BoundaryMode::Closed,
             correction: BoundaryCorrection::Off,
             xsph: 0.2,
+            cohesion: 0.0,
             diffusion: 0.0,
         };
         let sph_grid = SphParams {
@@ -1692,10 +2121,11 @@
         const TREADS: usize = 64;
         const ITERS: usize = 10;
 
-        // Production-shaped grid: cell size = 2h, full 64 m domain.
+        // Production-shaped grid: cell size = 2h, full 64 m horizontal extent, vertical
+        // extent capped at max_particle_height + 2h like `setup_water`.
         let cell_size = 2.0 * s * wp.smoothing_ratio;
         let cells_x = (crate::domain::SIZE_F32.x / cell_size).ceil() as usize;
-        let cells_y = (crate::domain::SIZE_F32.y / cell_size).ceil() as usize;
+        let cells_y = ((wp.max_particle_height + cell_size) / cell_size).ceil() as usize;
         let cells_z = (crate::domain::SIZE_F32.y / cell_size).ceil() as usize;
         let cells = cells_x * cells_y * cells_z;
         let cell_inv = 1.0 / cell_size;
@@ -1720,21 +2150,21 @@
         let sph = SphParams::from_water_parameters(&wp, s, crate::domain::SIZE_F32.x);
         let SphParams {
             h, h2, sigma, mass, rho0, rho_min_frac, b, gamma, alpha, speed_of_sound, neighbor,
-            domain, gravity, friction, boundary, correction, xsph, diffusion,
+            domain, gravity, friction, boundary, correction, xsph, diffusion, ..
         } = sph;
         let dt = 1.0 / crate::parameters::PHYSICS_TICKS_PER_SEC as f32 / wp.substeps.max(1) as f32;
 
-        // (label, particles per axis) — derived from the blob sizes used in production
-        // notes: [12,2,12] -> 2304, [16,2,16] -> 4096 (default), heights 3/6/9/18/36/72.
-        let configs: [(&str, usize, usize, usize); 8] = [
-            ("12x2x12", 24, 4, 24),
-            ("16x2x16", 32, 4, 32),
-            ("16x3x16", 32, 6, 32),
-            ("16x6x16", 32, 12, 32),
-            ("16x9x16", 32, 18, 32),
-            ("16x18x16", 32, 36, 32),
-            ("16x36x16", 32, 72, 32),
-            ("16x72x16", 32, 144, 32),
+        // (label, particles per axis) — blob footprints at the default 0.25 m spacing
+        // (counts = meters / spacing): 8x2x8 is the production default (8,192),
+        // 12x2x12 = 18,432, 16x2x16 = 32,768 (the full max_particles budget), then
+        // taller columns.
+        let configs: [(&str, usize, usize, usize); 6] = [
+            ("8x2x8", 32, 8, 32),
+            ("12x2x12", 48, 8, 48),
+            ("16x2x16", 64, 8, 64),
+            ("16x3x16", 64, 12, 64),
+            ("16x6x16", 64, 24, 64),
+            ("16x9x16", 64, 36, 64),
         ];
 
         fn bench(client: &Client, iters: usize, mut f: impl FnMut(&Client)) -> f64 {
@@ -1882,7 +2312,7 @@
                     BufferArg::from_raw_parts(list_h.clone(), num),
                     BufferArg::from_raw_parts(acc_h.clone(), num * 4),
                     BufferArg::from_raw_parts(delta_h.clone(), num * 4),
-                    h, h2, sigma, mass, alpha, speed_of_sound, xsph, cell_inv, domain,
+                    h, h2, sigma, mass, alpha, speed_of_sound, xsph, 0.0, cell_inv, domain,
                     cells_x, cells_y, cells_z, num, neighbor as u32, boundary as u32,
                 );
                 integrate_half::launch_unchecked::<f32>(
@@ -1999,7 +2429,7 @@
                     BufferArg::from_raw_parts(list_h.clone(), num),
                     BufferArg::from_raw_parts(acc_h.clone(), num * 4),
                     BufferArg::from_raw_parts(delta_h.clone(), num * 4),
-                    h, h2, sigma, mass, alpha, speed_of_sound, xsph, cell_inv, domain,
+                    h, h2, sigma, mass, alpha, speed_of_sound, xsph, 0.0, cell_inv, domain,
                     cells_x, cells_y, cells_z, num, neighbor as u32, boundary as u32,
                 );
             });
@@ -2073,15 +2503,16 @@
                     crate::domain::SIZE_F32.x, splat_cells, tx, ty,
                 );
             });
-            // Real back-to-back tick: 4 substeps under the production scheduler
-            // (`sph_tick`: one grid build + one density pass per substep, density/grid
-            // reused for the first force evaluation of the next substep) + vis, one sync.
-            // One warm tick first so `eval_current` is set and the timed ticks are the
-            // steady-state loop (not the priming evaluation).
-            sph_tick(&client, &mut p, sph, dt, 4);
+            // Real back-to-back tick: `wp.substeps` substeps under the production
+            // scheduler (`sph_tick`: one grid build + one density pass per substep,
+            // density/grid reused for the first force evaluation of the next substep)
+            // + vis, one sync. One warm tick first so `eval_current` is set and the
+            // timed ticks are the steady-state loop (not the priming evaluation).
+            let n_sub = wp.substeps.max(1) as usize;
+            sph_tick(&client, &mut p, sph, dt, n_sub);
             bevy::tasks::block_on(client.sync()).unwrap();
             let t_tick = bench(&client, 4, |c| {
-                sph_tick(c, &mut p, sph, dt, 4);
+                sph_tick(c, &mut p, sph, dt, n_sub);
                 let cur = if p.current_is_b { &p.pos_b } else { &p.pos_a };
                 unsafe {
                     splat_clear::launch_unchecked::<u32>(
@@ -2278,6 +2709,7 @@
                 boundary: BoundaryMode::Closed,
                 correction: BoundaryCorrection::Off,
                 xsph: 0.2,
+                cohesion: 0.0,
                 diffusion,
             };
             let reference = mk();
@@ -2488,7 +2920,7 @@
                 BufferArg::from_raw_parts(alloc_u(1), 1),
                 BufferArg::from_raw_parts(acc_new.clone(), num * 4),
                 BufferArg::from_raw_parts(alloc(4), 4),
-                h, h2, sigma, mass, alpha, 40.0, 0.0, 1.0 / (2.0 * h), 64.0,
+                h, h2, sigma, mass, alpha, 40.0, 0.0, 0.0, 1.0 / (2.0 * h), 64.0,
                 1, 1, 1, num, 0, 0,
             );
             probe_force_old::launch_unchecked::<f32, u32>(

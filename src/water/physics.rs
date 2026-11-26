@@ -110,11 +110,19 @@ pub struct SphParams {
     pub correction: BoundaryCorrection,
     /// XSPH velocity-smoothing coefficient (0 = off).
     pub xsph: f32,
+    /// Akinci-style pair cohesion strength (0 = off). Surface-tension-like: holds thin
+    /// sheets together (free surfaces see an imbalance; the bulk cancels by symmetry).
+    /// Prevents a 1-2 layer film from spreading into an inert granular skin (see
+    /// `film_pooling_diagnostic`); tunes the droplet/beading look.
+    pub cohesion: f32,
     /// delta-SPH density diffusion coefficient δ (0 = off).
     pub diffusion: f32,
 }
 
 impl SphParams {
+    /// The 0.25 m spacing's smoothing length (h_ref for the cohesion normalization).
+    pub const F32_H_REF_025: f32 = 0.25 * 1.3;
+
     /// Production pipeline: derives the SPH constants from the F4 tunables. The neighbor
     /// search, boundary model and correction are the production choices (the analytic
     /// tests configure these explicitly).
@@ -142,6 +150,13 @@ impl SphParams {
             boundary: BoundaryMode::Closed,
             correction: BoundaryCorrection::On,
             xsph: wp.xsph,
+            // The pair-cohesion force (beta * m^2 * W) scales with the particle mass
+            // (m ~ spacing^3), so the SAME beta is 8x stronger at 0.5 m spacing than at
+            // 0.25 m (the 0.5 m drop-slam reference exploded at 49 m/s). Normalize by
+            // (h_ref/h)^3 so `cohesion_strength` is calibrated at the 0.25 m spacing /
+            // h = 0.325 (see `film_pooling_diagnostic`: 0.02 -> 144 m^2/1.78 layers,
+            // 0.08 -> 67 m^2/3.81 layers vs 0 -> 240.8 m^2/1.06 layers).
+            cohesion: wp.cohesion_strength * (Self::F32_H_REF_025 / h).powi(3),
             diffusion: wp.diffusion,
         }
     }
@@ -618,19 +633,25 @@ pub(super) fn compute_density<F: Float + LaunchArg, I: Int + LaunchArg>(
         // adding ghost masses (which double-count) and preserves the EoS compression
         // signal (unlike Shepard renormalization).
         let d = if tx > 1 {
-            // Distance to the terrain SURFACE (local boundary model): for every terrain
-            // cell within the support radius (2h; the radius scales with the grid
-            // spacing, capped at 3 cells), the foot point is the bilinear surface point
-            // at the particle's (x, z) clamped into that cell, and the distance is taken
-            // AT THE CELL'S TANGENT PLANE (exact for the local bilinear patch at any
-            // slope). The minimum over the neighborhood is the wall distance.
+            // Multi-plane boundary model: every terrain cell within the support radius
+            // (2h; the radius scales with the grid spacing, capped at 3 cells) has a
+            // local bilinear patch -> a tangent plane (foot point + gradient normal),
+            // and the renormalization is the SUM of the per-plane support deficits.
+            // ONE plane is not enough for concave pockets: in a narrow V the fluid
+            // loses support to BOTH walls, and the single nearest plane under-corrects
+            // the second wall entirely, so the pocket has to compress until the EoS
+            // springs back — the residual ~1-2 m/s slosh a single plane leaves in
+            // every narrow valley (measured by `drop_slam_resolution_stability`).
             //
-            // The former (y - b) VERTICAL distance is exact only for a flat floor:
-            // under/beside a steep face it collapses to ~0, so c(q0) -> 0.5 doubles the
-            // density and the Tait EoS explodes the fluid (production max_surf 31 m).
-            // The tangent-plane distance is the correct measure on cliffs, ridges and
-            // any future heightfield feature; it also handles particles inside the
-            // terrain (buried: returns the perpendicular burial depth, bounded).
+            // Planes are counted only where they genuinely bound the fluid:
+            //   * the OWN cell's plane (the particle's (x, z) foot lies inside it);
+            //   * a NEIGHBOR cell's plane only when the particle is ABOVE it (s >= 0)
+            //     AND its normal is rotated > 45 deg from the own cell's (a distinct
+            //     wall of the pocket — near-parallel planes are the SAME wall; summing
+            //     them would double-count, a flat floor would count 3x3);
+            //   * a neighbor plane whose extension rises ABOVE the particle (s < 0 —
+            //     the concave-from-fluid bowl shore) is invalid: only the plain foot
+            //     distance counts (the bowl-lake pumping regression guard).
             let th = domain / F::cast_from(tx as f32);
             let fx = xi / th;
             let fz = zi / th;
@@ -640,7 +661,39 @@ pub(super) fn compute_density<F: Float + LaunchArg, I: Int + LaunchArg>(
             let one = F::new(1.0_f32);
             let xm = usize::cast_from(clamp(fx, F::new(0.0_f32), F::cast_from((tx - 1) as f32)));
             let zm = usize::cast_from(clamp(fz, F::new(0.0_f32), F::cast_from((ty - 1) as f32)));
-            let mut best = F::new(1e10_f32);
+            // Own cell first (reference normal + primary distance).
+            let o_u = clamp(
+                fx - F::cast_from(xm as f32),
+                F::new(0.0_f32),
+                F::new(1.0_f32),
+            );
+            let o_v = clamp(
+                fz - F::cast_from(zm as f32),
+                F::new(0.0_f32),
+                F::new(1.0_f32),
+            );
+            let o_xx1 = (xm + 1usize).min(tx - 1usize);
+            let o_zz1 = (zm + 1usize).min(ty - 1usize);
+            let o_b00 = terrain[xm + zm * tx];
+            let o_b10 = terrain[o_xx1 + zm * tx];
+            let o_b01 = terrain[xm + o_zz1 * tx];
+            let o_b11 = terrain[o_xx1 + o_zz1 * tx];
+            let o_qy = o_b00 * (one - o_u) * (one - o_v)
+                + o_b10 * o_u * (one - o_v)
+                + o_b01 * (one - o_u) * o_v
+                + o_b11 * o_u * o_v;
+            let o_dx = xi - (F::cast_from(xm as f32) + o_u) * th;
+            let o_dy = yi - o_qy;
+            let o_dz = zi - (F::cast_from(zm as f32) + o_v) * th;
+            let o_gx = ((o_b10 - o_b00) * (one - o_v) + (o_b11 - o_b01) * o_v) / th;
+            let o_gz = ((o_b01 - o_b00) * (one - o_u) + (o_b11 - o_b10) * o_u) / th;
+            let o_nrm = (o_gx * o_gx + o_gz * o_gz + one).sqrt();
+            let o_s = (o_dy - o_gx * o_dx - o_gz * o_dz) / o_nrm;
+            let mut best = if o_s < F::new(0.0_f32) { -o_s } else { o_s };
+            let own_gx = o_gx;
+            let own_gz = o_gz;
+            let own_nrm = o_nrm;
+            let mut extra = F::new(0.0_f32);
             for kz in 0..(rad + rad + 1usize) {
                 for kx in 0..(rad + rad + 1usize) {
                     let xid = xm + kx;
@@ -691,66 +744,135 @@ pub(super) fn compute_density<F: Float + LaunchArg, I: Int + LaunchArg>(
                     let gx = ((b10 - b00) * (one - v) + (b11 - b01) * v) / th;
                     let gz = ((b01 - b00) * (one - u) + (b11 - b10) * u) / th;
                     let nrm = (gx * gx + gz * gz + one).sqrt();
-                    if cxx == xm && czz == zm {
-                        // Own cell: perpendicular distance to the local tangent plane
-                        // (correct on steep faces: the vertical demo (y - b) is exact
-                        // only for a floor, and a neighbor plane would be chosen in a
-                        // CONCAVE wall interior where the extended rim plane cuts
-                        // through the fluid at an artificially small distance and
-                        // pumps the shore (the bowl-lake regression).
-                        let s = (dy - gx * dx - gz * dz) / nrm;
-                        let dk = if s < F::new(0.0_f32) { -s } else { s };
-                        best = best.min(dk);
-                    } else {
-                        // Neighbor cells: distance to the actual foot point on the
-                        // patch (no plane extension beyond its cell).
-                        let dk = (dx * dx + dy * dy + dz * dz).sqrt();
-                        best = best.min(dk);
+                    let s = (dy - gx * dx - gz * dz) / nrm;
+                    if s >= F::new(0.0_f32) {
+                        let dotn = (own_gx * gx + own_gz * gz + one) / (own_nrm * nrm);
+                        if dotn < F::new(0.707_f32) {
+                            extra = extra + {
+                let bq = ((s / h)).min(F::new(2.0_f32));
+                let mut blw = F::new(0.0_f32);
+                if bq < F::new(1.0_f32) {
+                    let q2 = bq * bq;
+                    let q3 = q2 * bq;
+                    let q5 = q3 * q2;
+                    let q6 = q5 * bq;
+                    let fa1 = F::new(0.158333_f32) - F::new(0.275_f32) * bq;
+                    let fa0 = F::new(-0.1666667_f32) * q3 + F::new(0.075_f32) * q5 - F::new(0.025_f32) * q6;
+                    let fb = F::new(0.0916667_f32) - F::new(0.05_f32) * bq;
+                    blw = F::new(2.0_f32) * (fa1 - fa0 + fb);
+                } else if bq < F::new(2.0_f32) {
+                    let t = F::new(2.0_f32) - bq;
+                    let t4 = t * t * t * t;
+                    let t5 = t4 * t;
+                    let t6 = t5 * t;
+                    blw = F::new(2.0_f32) * (F::new(0.125_f32) * t * t4
+                        - F::new(0.05_f32) * (F::new(4.0_f32) - bq) * t5
+                        + t6 / F::new(24.0_f32));
+                }
+                blw
+            }
+                        }
                     }
+                    let dk = (dx * dx + dy * dy + dz * dz).sqrt();
+                    best = best.min(dk);
                 }
             }
-            best.max(F::new(0.001_f32))
+            ({
+                let bq = ((best / h)).min(F::new(2.0_f32));
+                let mut blw = F::new(0.0_f32);
+                if bq < F::new(1.0_f32) {
+                    let q2 = bq * bq;
+                    let q3 = q2 * bq;
+                    let q5 = q3 * q2;
+                    let q6 = q5 * bq;
+                    let fa1 = F::new(0.158333_f32) - F::new(0.275_f32) * bq;
+                    let fa0 = F::new(-0.1666667_f32) * q3 + F::new(0.075_f32) * q5 - F::new(0.025_f32) * q6;
+                    let fb = F::new(0.0916667_f32) - F::new(0.05_f32) * bq;
+                    blw = F::new(2.0_f32) * (fa1 - fa0 + fb);
+                } else if bq < F::new(2.0_f32) {
+                    let t = F::new(2.0_f32) - bq;
+                    let t4 = t * t * t * t;
+                    let t5 = t4 * t;
+                    let t6 = t5 * t;
+                    blw = F::new(2.0_f32) * (F::new(0.125_f32) * t * t4
+                        - F::new(0.05_f32) * (F::new(4.0_f32) - bq) * t5
+                        + t6 / F::new(24.0_f32));
+                }
+                blw
+            }) + extra
         } else {
-            yi.max(F::new(0.001_f32))
+            // Flat floor only (no terrain grid): the distance above y = 0.
+            {
+                let bq = ((yi.max(F::new(0.001_f32)) / h)).min(F::new(2.0_f32));
+                let mut blw = F::new(0.0_f32);
+                if bq < F::new(1.0_f32) {
+                    let q2 = bq * bq;
+                    let q3 = q2 * bq;
+                    let q5 = q3 * q2;
+                    let q6 = q5 * bq;
+                    let fa1 = F::new(0.158333_f32) - F::new(0.275_f32) * bq;
+                    let fa0 = F::new(-0.1666667_f32) * q3 + F::new(0.075_f32) * q5 - F::new(0.025_f32) * q6;
+                    let fb = F::new(0.0916667_f32) - F::new(0.05_f32) * bq;
+                    blw = F::new(2.0_f32) * (fa1 - fa0 + fb);
+                } else if bq < F::new(2.0_f32) {
+                    let t = F::new(2.0_f32) - bq;
+                    let t4 = t * t * t * t;
+                    let t5 = t4 * t;
+                    let t6 = t5 * t;
+                    blw = F::new(2.0_f32) * (F::new(0.125_f32) * t * t4
+                        - F::new(0.05_f32) * (F::new(4.0_f32) - bq) * t5
+                        + t6 / F::new(24.0_f32));
+                }
+                blw
+            }
         };
-        // Closed-box world walls (periodic == 0) are boundaries too: the fluid pile
-        // against them has its kernel support truncated exactly like at the terrain,
-        // and without the renormalization it erupts (the production corner eruption).
-        // The planes are exact flat walls, so the distance to each is exact.
-        let d = if periodic == 0 {
-            let dw = xi.min(domain - xi).min(zi).min(domain - zi);
-            d.min(dw.max(F::new(0.001_f32)))
+        // Closed-box world walls (periodic == 0) are boundaries too: their deficit is
+        // added SEPARATELY (an exact plane, always a true half-space bound). The old
+        // `d = min(d, dw)` folded the nearest wall into the primary distance, which is
+        // right for walls alone but counts only ONE of the two truncations in a
+        // wall+terrain corner (the pile there rested under-corrected).
+        let below = if periodic == 0 {
+            let dw = xi.min(domain - xi).min(zi).min(domain - zi).max(F::new(0.001_f32));
+            d + {
+                let bq = ((dw / h)).min(F::new(2.0_f32));
+                let mut blw = F::new(0.0_f32);
+                if bq < F::new(1.0_f32) {
+                    let q2 = bq * bq;
+                    let q3 = q2 * bq;
+                    let q5 = q3 * q2;
+                    let q6 = q5 * bq;
+                    let fa1 = F::new(0.158333_f32) - F::new(0.275_f32) * bq;
+                    let fa0 = F::new(-0.1666667_f32) * q3 + F::new(0.075_f32) * q5 - F::new(0.025_f32) * q6;
+                    let fb = F::new(0.0916667_f32) - F::new(0.05_f32) * bq;
+                    blw = F::new(2.0_f32) * (fa1 - fa0 + fb);
+                } else if bq < F::new(2.0_f32) {
+                    let t = F::new(2.0_f32) - bq;
+                    let t4 = t * t * t * t;
+                    let t5 = t4 * t;
+                    let t6 = t5 * t;
+                    blw = F::new(2.0_f32) * (F::new(0.125_f32) * t * t4
+                        - F::new(0.05_f32) * (F::new(4.0_f32) - bq) * t5
+                        + t6 / F::new(24.0_f32));
+                }
+                blw
+            }
         } else {
             d
         };
-        let q0 = (d / h).min(F::new(2.0_f32));
-        // Closed-form support fraction (see the `halfspace_c` docs above).
-        let mut below = F::new(0.0_f32);
-        if q0 < F::new(1.0_f32) {
-            let q2 = q0 * q0;
-            let q3 = q2 * q0;
-            let q5 = q3 * q2;
-            let q6 = q5 * q0;
-            let fa1 = F::new(0.158333_f32) - F::new(0.275_f32) * q0;
-            let fa0 = F::new(-0.1666667_f32) * q3 + F::new(0.075_f32) * q5 - F::new(0.025_f32) * q6;
-            let fb = F::new(0.0916667_f32) - F::new(0.05_f32) * q0;
-            below = F::new(2.0_f32) * (fa1 - fa0 + fb);
-        } else {
-            if q0 < F::new(2.0_f32) {
-                let t = F::new(2.0_f32) - q0;
-                let t4 = t * t * t * t;
-                let t5 = t4 * t;
-                let t6 = t5 * t;
-                below = F::new(2.0_f32) * (F::new(0.125_f32) * t * t4
-                    - F::new(0.05_f32) * (F::new(4.0_f32) - q0) * t5
-                    + t6 / F::new(24.0_f32));
-            }
-        }
-        let corr = (F::new(1.0_f32) - below).max(F::new(0.5_f32));
+        // Sum of per-plane support deficits -> support fraction. The 0.25 floor caps
+        // the worst legitimate case (a 90 deg corner: two walls at ~0 each contribute
+        // ~0.5 -> c = 0.25, exact for the corner; the inclusion-exclusion overlap of
+        // two planes is bounded by this cap, so steeper wedges stay finite).
+        let corr = (F::new(1.0_f32) - below).max(F::new(0.25_f32));
         state[p] = (rho + diffusion * diff) / corr;
     } else {
         state[p] = rho + diffusion * diff;
     }
+    // RAW summed density (pre-correction, pre-clamp): the free-surface/membrane key —
+    // the film/surface shell has truncated support (raw < 0.95 rho0) while the
+    // interior sums out to rho0, and the boundary-corrected value cannot tell the
+    // difference (the correction bakes a thin film up to ~rho0).
+    let raw_rho = rho + diffusion * diff;
     // Clamp at rho0: no negative (tensile) pressure. This avoids the classical WCSPH
     // pairwise tensile instability, which would otherwise collapse a column into a
     // monolayer (fluid "sticking" to itself).
@@ -760,7 +882,11 @@ pub(super) fn compute_density<F: Float + LaunchArg, I: Int + LaunchArg>(
     state[p + 3] = F::new(0.0_f32);
     cache[p] = state[p + 1] * (F::new(1.0_f32) / (state[p] * state[p]));
     cache[p + 1] = state[p];
-    cache[p + 2] = F::new(0.0_f32);
+    // Unclamped density fraction (boundary-corrected): the free-surface/membrane gate
+    // for the cohesion force (see `compute_force`) — the bulk sits at >= ~1.0 and the
+    // film/surface shell below, so a pair test on this keeps the tension in the skin
+    // instead of squeezing the whole volume.
+    cache[p + 2] = raw_rho / rho0;
     cache[p + 3] = F::new(0.0_f32);
 }
 
@@ -786,6 +912,7 @@ pub(super) fn compute_force<F: Float + LaunchArg, I: Int + LaunchArg>(
     alpha: F,
     speed_of_sound: F,
     xsph: F,
+    cohesion: F,
     cell_inv: F,
     domain: F,
     cx: usize,
@@ -902,6 +1029,27 @@ pub(super) fn compute_force<F: Float + LaunchArg, I: Int + LaunchArg>(
                     avy = avy - f * vy;
                     avz = avz - f * vz;
                 }
+                // Free-surface/membrane gate: only pairs of density-deficient particles
+                // (film/surface shell: RAW summed density < rho0 — see `compute_density`
+                // cache[p+2]) interact — the bulk sits at ~rho0 and would otherwise get
+                // squeezed (the drop-slam blob's full-surface pull slammed the EoS and
+                // recoiled single particles).
+                //
+                // GRADIENT-based cohesion (Akinci): the pair force is proportional to
+                // ∂W/∂r, which vanishes at r -> 0 (the kernel's own maximum) — the
+                // W/r form is maximal AT CONTACT and fights the EoS spring at over-close
+                // range (the settled-pool slingshots). The gradient peaks mid-range and
+                // is zero exactly where the EoS is stiffest; the same `grad_mag` the
+                // pressure force uses, so it costs nothing.
+                if cohesion > F::new(0.0_f32)
+                    && cache[p + 2] < F::new(0.95_f32)
+                    && cache[pj + 2] < F::new(0.95_f32)
+                {
+                    let f = cohesion * mass * mass * grad_mag;
+                    ax = ax + f * dx;
+                    ay = ay + f * dy;
+                    az = az + f * dz;
+                }
             }
         }
         }
@@ -985,6 +1133,16 @@ pub(super) fn compute_force<F: Float + LaunchArg, I: Int + LaunchArg>(
                                         avx = avx - f * vx;
                                         avy = avy - f * vy;
                                         avz = avz - f * vz;
+                                    }
+                                    // Free-surface/membrane gate + gradient form (dense loop).
+                                    if cohesion > F::new(0.0_f32)
+                                        && cache[p + 2] < F::new(0.95_f32)
+                                        && cache[pj + 2] < F::new(0.95_f32)
+                                    {
+                                        let f = cohesion * mass * mass * grad_mag;
+                                        ax = ax + f * dx;
+                                        ay = ay + f * dy;
+                                        az = az + f * dz;
                                     }
                                 }
                             }
@@ -1180,6 +1338,18 @@ pub(super) fn integrate_half<F: Float + LaunchArg>(
     }
     }
 
+    // NaN positions would poison the neighbor grid and every later read; keep the
+    // pre-step position if a component went non-finite (the velocity guard in
+    // `finish_verlet` already zeroes the blast).
+    if !(x - x == F::new(0.0_f32)) {
+        x = pos_in[p];
+    }
+    if !(y - y == F::new(0.0_f32)) {
+        y = pos_in[p + 1];
+    }
+    if !(z - z == F::new(0.0_f32)) {
+        z = pos_in[p + 2];
+    }
     pos_out[p] = x;
     pos_out[p + 1] = y;
     pos_out[p + 2] = z;
@@ -1206,9 +1376,35 @@ pub(super) fn finish_verlet<F: Float + LaunchArg>(
     }
     let p = i * 4;
     let ht = dt * F::new(0.5_f32);
-    vel[p] = vel[p] + acc[p] * ht;
-    vel[p + 1] = vel[p + 1] + (acc[p + 1] - gravity) * ht;
-    vel[p + 2] = vel[p + 2] + acc[p + 2] * ht;
+    let mut vx = vel[p] + acc[p] * ht;
+    let mut vy = vel[p + 1] + (acc[p + 1] - gravity) * ht;
+    let mut vz = vel[p + 2] + acc[p + 2] * ht;
+    // Blast containment: a parameter-induced instability can produce absurd or NaN
+    // velocities (a NaN poisons every pair sum it enters; a 1e6 m/s particle stays
+    // off-map for minutes and keeps the surface/splat streams saturated). Kill NaN
+    // and cap |v| at 40 m/s — above every test-validated velocity (the drop-slam
+    // transient is ~38 m/s, free fall ~20), so the battery is untouched; the escape
+    // stays bounded and the render streams sane.
+    if !(vx - vx == F::new(0.0_f32)) {
+        vx = F::new(0.0_f32);
+    }
+    if !(vy - vy == F::new(0.0_f32)) {
+        vy = F::new(0.0_f32);
+    }
+    if !(vz - vz == F::new(0.0_f32)) {
+        vz = F::new(0.0_f32);
+    }
+    let vm2 = vx * vx + vy * vy + vz * vz;
+    let v_max2 = F::new(1600.0_f32);
+    if vm2 > v_max2 {
+        let scale = F::new(40.0_f32) / vm2.sqrt();
+        vx = vx * scale;
+        vy = vy * scale;
+        vz = vz * scale;
+    }
+    vel[p] = vx;
+    vel[p + 1] = vy;
+    vel[p + 2] = vz;
     vel[p + 3] = F::new(0.0_f32);
 }
 
@@ -1231,9 +1427,30 @@ pub(super) fn finish_verlet_copy_rho<F: Float + LaunchArg>(
     }
     let p = i * 4;
     let ht = dt * F::new(0.5_f32);
-    vel[p] = vel[p] + acc[p] * ht;
-    vel[p + 1] = vel[p + 1] + (acc[p + 1] - gravity) * ht;
-    vel[p + 2] = vel[p + 2] + acc[p + 2] * ht;
+    let mut vx = vel[p] + acc[p] * ht;
+    let mut vy = vel[p + 1] + (acc[p + 1] - gravity) * ht;
+    let mut vz = vel[p + 2] + acc[p + 2] * ht;
+    // Blast containment (see `finish_verlet`).
+    if !(vx - vx == F::new(0.0_f32)) {
+        vx = F::new(0.0_f32);
+    }
+    if !(vy - vy == F::new(0.0_f32)) {
+        vy = F::new(0.0_f32);
+    }
+    if !(vz - vz == F::new(0.0_f32)) {
+        vz = F::new(0.0_f32);
+    }
+    let vm2 = vx * vx + vy * vy + vz * vz;
+    let v_max2 = F::new(1600.0_f32);
+    if vm2 > v_max2 {
+        let scale = F::new(40.0_f32) / vm2.sqrt();
+        vx = vx * scale;
+        vy = vy * scale;
+        vz = vz * scale;
+    }
+    vel[p] = vx;
+    vel[p + 1] = vy;
+    vel[p + 2] = vz;
     vel[p + 3] = F::new(0.0_f32);
     rho_prev[p] = state[p];
 }
@@ -1601,7 +1818,7 @@ pub(super) fn launch_force(
     params: SphParams,
 ) {
     let SphParams {
-        h, h2, sigma, mass, alpha, speed_of_sound, xsph,
+        h, h2, sigma, mass, alpha, speed_of_sound, xsph, cohesion,
         neighbor, domain, boundary, ..
     } = params;
     let dim = LAUNCH_DIM;
@@ -1626,6 +1843,7 @@ pub(super) fn launch_force(
             alpha,
             speed_of_sound,
             xsph,
+            cohesion,
             cell_inv,
             domain,
             p.cells_x,
@@ -1984,10 +2202,14 @@ pub fn setup_water(
     let terrain_handle = client.empty(terrain_bytes);
     client.write(&terrain_handle, bytes(&terrain.height_map.buffer));
 
-    // Neighbor grid: cell size = SPH support (2h).
+    // Neighbor grid: cell size = SPH support (2h). Only the water column matters:
+    // the vertical extent is capped at the max valid height + 2h headroom, because
+    // `grid_count` clamps higher particles into the top layer anyway (same behavior as
+    // a full-height grid) while the zero/count/scan kernels all scale with the cell
+    // count — a full 64 m tall grid at small h is ~970k cells, ~7x the needed budget.
     let cell_size = 2.0 * s * params.smoothing_ratio;
     let cells_x = (crate::domain::SIZE_F32.x / cell_size).ceil() as usize;
-    let cells_y = (crate::domain::SIZE_F32.y / cell_size).ceil() as usize;
+    let cells_y = ((params.max_particle_height + cell_size) / cell_size).ceil() as usize;
     let cells_z = (crate::domain::SIZE_F32.y / cell_size).ceil() as usize;
     let cells = cells_x * cells_y * cells_z;
     let grid_counts = client.empty(cells * core::mem::size_of::<u32>());

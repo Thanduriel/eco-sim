@@ -96,6 +96,11 @@ pub struct WaterParameters {
     /// SPH: velocity smoothing used inside the half-step integrator (stabilizes the
     /// slosh; 0 = plain WCSPH). Test-validated value 0.2.
     pub xsph: f32,
+    /// SPH: Akinci-style pair cohesion strength (0 = off). Surface-tension-like: holds
+    /// thin sheets together and beads the pour — the bulk cancels by symmetry (only
+    /// free surfaces and films see the imbalance), so it does NOT change the pressure
+    /// balance but stops a 1-2 layer film from spreading into an inert granular skin.
+    pub cohesion_strength: f32,
     /// SPH: delta-SPH density diffusion coefficient (0 = off). Test-validated 0.0.
     pub diffusion: f32,
     /// SPH: Tait exponent gamma.
@@ -106,7 +111,8 @@ pub struct WaterParameters {
     pub stiffness_clamp: f32,
     /// SPH: smoothing length as a multiple of the particle spacing (`h = ratio * spacing`).
     pub smoothing_ratio: f32,
-    /// Grid extent in y used for the neighbor cells (particles above this are invalid).
+    /// Grid extent in y used for the neighbor cells (particles above this are clamped
+    /// into the top grid layer; the grid spans `max_particle_height + 2h`).
     pub max_particle_height: f32,
     /// Total SPH particle budget: the initial blob plus every particle added with the
     /// stream brush (picking mode `3`, hold right mouse). All per-particle GPU buffers
@@ -118,8 +124,8 @@ pub struct WaterParameters {
     /// Stream brush: height (m) above the terrain raycast point at which new particles
     /// are born (constant offset, independent of the surface slope).
     pub spawn_height_offset: f32,
-    /// Stream brush: horizontal jitter radius (m) around the raycast point (random; keeps
-    /// the pour from stacking streams of particles on exactly one lattice point).
+    /// Stream brush: horizontal jitter radius (m) around the raycast point (random;
+    /// keeps the pour from stacking streams of particles on exactly one lattice point).
     pub spawn_radius: f32,
     /// Phase 3 rendering: water depth (m) at which the surface color saturates to "deep".
     pub surface_depth_scale: f32,
@@ -128,7 +134,7 @@ pub struct WaterParameters {
     pub surface_alpha_scale: f32,
     /// Phase 4: render the SPH particles themselves (billboard sprites; debugging + spray).
     pub particle_vis: bool,
-    /// World diameter of the particle sprites (m; spacing is 0.5, so 0.6 slightly overlaps).
+    /// World diameter of the particle sprites (m; spacing is 0.25, so 0.3 slightly overlaps).
     pub particle_size: f32,
     /// Alpha of the particle sprites (1.0 = solid; lower = glassy spray).
     pub particle_alpha: f32,
@@ -138,28 +144,29 @@ impl Default for WaterParameters {
     fn default() -> Self {
         WaterParameters {
             is_active: true,
-            substeps: 4,
-            particle_spacing: 0.5,
-            blob_size: [16.0, 2.0, 16.0],
-            debug_count_scale: 4.0,
+            substeps: 8,
+            particle_spacing: 0.25,
+            blob_size: [8.0, 2.0, 8.0],
+            debug_count_scale: 2.0,
             terrain_friction: 3.0,
             fluid_density: 1000.0,
             sound_speed: 40.0,
             gamma: 7.0,
             viscosity_alpha: 0.3,
             xsph: 0.2,
+            cohesion_strength: 0.008,
             diffusion: 0.0,
             stiffness_clamp: 0.1,
             smoothing_ratio: 1.3,
             max_particle_height: 8.0,
             max_particles: 32768,
-            spawn_flow: 32.0,
-            spawn_height_offset: 1.5,
-            spawn_radius: 0.2,
+            spawn_flow: 64.0,
+            spawn_height_offset: 1.0,
+            spawn_radius: 0.1,
             surface_depth_scale: 4.0,
             surface_alpha_scale: 1.0,
             particle_vis: true,
-            particle_size: 0.6,
+            particle_size: 0.3,
             particle_alpha: 0.9,
         }
     }

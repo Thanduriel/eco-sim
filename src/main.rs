@@ -30,6 +30,20 @@ mod player_inputs;
 mod terrain;
 mod water;
 
+
+/// Caps the fixed-timestep catch-up: bevy's default `max_delta` (250 ms = 15 fixed
+/// ticks) lets an over-budget sim fall into the FixedUpdate death spiral — if the tick
+/// cost exceeds the 60 Hz budget (e.g. water at the full `max_particles` buffer:
+/// 17.9 ms/tick vs 16.67 ms), any slow frame seeds a backlog, each frame then runs
+/// 15 ticks (268 ms + render), and the frame rate locks at ~3 fps forever. The cap
+/// (100 ms = 6 ticks) does NOT change the physics step (dt stays fixed; fixed-step
+/// consistency holds), it only bounds how much backlog can run per frame: the sim goes
+/// into controlled slow-motion under overload instead of freezing, and recovers when
+/// the load drops. See bevy_time's `Virtual::max_delta` docs (the death-spiral section).
+pub fn cap_fixed_catchup(mut time: ResMut<Time<bevy::time::Virtual>>) {
+    time.set_max_delta(std::time::Duration::from_millis(100));
+}
+
 fn main() {
     App::new()
         .insert_resource(GlobalAmbientLight::NONE)
@@ -88,6 +102,7 @@ fn main() {
         .add_systems(Update, player_inputs::vis_fields_system)
         .add_systems(Update, terrain::field_vis_refresh_system)
         .add_systems(Update, hud::hud_system)
+        .add_systems(Startup, cap_fixed_catchup)
         .add_systems(Update, player_inputs::general_actions_system)
         .add_systems(FixedUpdate, organism::update_organisms_system)
         .add_systems(FixedUpdate, organism::propagate_organisms_system)

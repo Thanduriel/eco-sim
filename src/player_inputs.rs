@@ -70,9 +70,6 @@ fn terrain_point_under_cursor(
     hits.into_iter().map(|(_, hit)| hit.point).next()
 }
 
-/// Stream brush: a continuous pour while the right mouse button is held, at a constant
-/// height offset above the terrain under the cursor — the same button the other pick
-/// tools use, so the camera's left-hold look is untouched.
 pub fn water_stream_system(
     mut ray_cast: MeshRayCast,
     terrain_query: Query<(), With<Terrain>>,
