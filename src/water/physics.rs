@@ -150,13 +150,18 @@ impl SphParams {
             boundary: BoundaryMode::Closed,
             correction: BoundaryCorrection::On,
             xsph: wp.xsph,
-            // The pair-cohesion force (beta * m^2 * W) scales with the particle mass
-            // (m ~ spacing^3), so the SAME beta is 8x stronger at 0.5 m spacing than at
-            // 0.25 m (the 0.5 m drop-slam reference exploded at 49 m/s). Normalize by
-            // (h_ref/h)^3 so `cohesion_strength` is calibrated at the 0.25 m spacing /
-            // h = 0.325 (see `film_pooling_diagnostic`: 0.02 -> 144 m^2/1.78 layers,
-            // 0.08 -> 67 m^2/3.81 layers vs 0 -> 240.8 m^2/1.06 layers).
-            cohesion: wp.cohesion_strength * (Self::F32_H_REF_025 / h).powi(3),
+            // The pair-cohesion force (beta * m^2 * dW/dr, the GRADIENT form — the W/r
+            // form was retired, see AGENTS.md) at a fixed smoothing ratio scales as
+            // spacing^2: m ~ s^3 and dW/dr ~ 1/h^4 = 1/(ratio·s)^4, so m^2·dW/dr ~ s^2.
+            // The same raw beta is therefore (s_ref/s)^2 weaker/stronger off the
+            // calibration spacing — the 0.5 m drop-slam reference exploded at 49 m/s
+            // with NO normalization. Normalize by (h_ref/h)^2 so `cohesion_strength`
+            // stays calibrated at the 0.25 m spacing / h = 0.325 (the
+            // `film_pooling_diagnostic` map: 0.005 -> calm 234 m^2/1.09 layers,
+            // 0.02 -> breathing 215.6 m^2/1.19 layers, 0.08 -> violent 68.9 m^2/3.72).
+            // NOTE: (h_ref/h)^3 (the old W/r form's scaling) overshoots by (s_ref/s) —
+            // at 0.2 m it would run 25% hotter than the calibration.
+            cohesion: wp.cohesion_strength * (Self::F32_H_REF_025 / h).powi(2),
             diffusion: wp.diffusion,
         }
     }

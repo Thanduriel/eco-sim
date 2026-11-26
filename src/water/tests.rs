@@ -1456,6 +1456,7 @@
         let cases = [
             (0.25f32, 1.0 / 480.0, "0.25 spacing, 8 substeps (c0 dt/h = 0.256)"),
             (0.25f32, 1.0 / 240.0, "0.25 spacing, 4 substeps (c0 dt/h = 0.513)"),
+            (0.20f32, 1.0 / 240.0, "0.20 spacing, 4 substeps (c0 dt/h = 0.641)"),
             (0.5f32, 1.0 / 240.0, "0.50 spacing, 4 substeps (old calibration)"),
         ];
         for (spacing, dt, label) in cases {
@@ -1715,9 +1716,14 @@
         write(&terr_h, &terrain);
 
         // (label, layers, rho_min_frac, alpha, xsph, friction, cohesion)
-        let cases: [(&str, usize, f32, f32, f32, f32, f32); 7] = [
+        // Pinned at the 0.25 m / h = 0.325 calibration geometry (the cohesion map in
+        // AGENTS.md is anchored there). The 0.0125 row = the new 0.20 m production
+        // default's strength: `cohesion_strength 0.008 x (h_ref/h)^2 = 0.0125` — the
+        // normalization guarantees the same physical pair force at 0.2 m.
+        let cases: [(&str, usize, f32, f32, f32, f32, f32); 8] = [
             ("1 layer, production", 1, 1.0, 0.3, 0.2, 3.0, 0.0),
             ("1 layer, cohesion 0.005", 1, 1.0, 0.3, 0.2, 3.0, 0.005),
+            ("1 layer, cohesion 0.0125 (0.2 m default)", 1, 1.0, 0.3, 0.2, 3.0, 0.0125),
             ("1 layer, cohesion 0.02", 1, 1.0, 0.3, 0.2, 3.0, 0.02),
             ("1 layer, cohesion 0.08", 1, 1.0, 0.3, 0.2, 3.0, 0.08),
             ("2 layers, production", 2, 1.0, 0.3, 0.2, 3.0, 0.0),
@@ -2154,11 +2160,12 @@
         } = sph;
         let dt = 1.0 / crate::parameters::PHYSICS_TICKS_PER_SEC as f32 / wp.substeps.max(1) as f32;
 
-        // (label, particles per axis) — blob footprints at the default 0.25 m spacing
-        // (counts = meters / spacing): 8x2x8 is the production default (8,192),
-        // 12x2x12 = 18,432, 16x2x16 = 32,768 (the full max_particles budget), then
-        // taller columns.
-        let configs: [(&str, usize, usize, usize); 6] = [
+        // (label, particles per axis) — blob footprints at the current default spacing
+        // (counts = meters / spacing): 40x10x40 = 8x2x8 m at 0.20 = the production
+        // default (16,000), 8x2x8 = 8,192 (the old 0.25 m default), then taller
+        // columns.
+        let configs: [(&str, usize, usize, usize); 7] = [
+            ("40x10x40 (default)", 40, 10, 40),
             ("8x2x8", 32, 8, 32),
             ("12x2x12", 48, 8, 48),
             ("16x2x16", 64, 8, 64),

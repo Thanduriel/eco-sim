@@ -144,8 +144,8 @@ impl Default for WaterParameters {
     fn default() -> Self {
         WaterParameters {
             is_active: true,
-            substeps: 8,
-            particle_spacing: 0.25,
+            substeps: 4,
+            particle_spacing: 0.20,
             blob_size: [8.0, 2.0, 8.0],
             debug_count_scale: 2.0,
             terrain_friction: 3.0,
@@ -162,11 +162,13 @@ impl Default for WaterParameters {
             max_particles: 32768,
             spawn_flow: 64.0,
             spawn_height_offset: 1.0,
-            spawn_radius: 0.1,
+            spawn_radius: 0.2,
             surface_depth_scale: 4.0,
             surface_alpha_scale: 1.0,
             particle_vis: true,
-            particle_size: 0.3,
+            // Sprite diameter in units of the rest spacing: 1.2x at 0.25/0.3, kept at
+            // the same ratio for the 0.20 m default (F4-tunable).
+            particle_size: 0.24,
             particle_alpha: 0.9,
         }
     }
