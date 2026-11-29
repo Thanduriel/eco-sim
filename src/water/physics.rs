@@ -115,6 +115,21 @@ pub struct SphParams {
     /// Prevents a 1-2 layer film from spreading into an inert granular skin (see
     /// `film_pooling_diagnostic`); tunes the droplet/beading look.
     pub cohesion: f32,
+    /// Curvature-normalized surface tension (heightfield kappa; 0 = off). Pulls the
+    /// interface skin toward the curvature center; ZERO on flat surfaces (the kappa of
+    /// a flat pool is exactly 0) — the property pair cohesion lacks, which is why
+    /// strong cohesion made flat pools breathe. The per-cell vector stream is produced
+    /// by `surface_curvature` (once per tick) and applied per-particle in
+    /// `compute_force` (no pair work at all).
+    pub tension: f32,
+    /// Curvature gate for the pair cohesion (m^-1; 0 = off): cohesion pairs engage only
+    /// when EITHER particle sits in a surface cell whose heightfield kappa exceeds the
+    /// threshold (`cache[p+3]`, written by `compute_density` from the one-tick-old
+    /// curvature stream). The film rim/beads (kappa 2-30) get the strong contraction,
+    /// the flat interior (kappa ~0.02) is left alone — this is the mechanical fix for
+    /// the breathing the strong-cohesion rows show (an in-plane interior creep the
+    /// vertical kappa-tension cannot damp; `film_pooling_diagnostic`).
+    pub cohesion_gate: f32,
     /// delta-SPH density diffusion coefficient δ (0 = off).
     pub diffusion: f32,
 }
@@ -162,6 +177,8 @@ impl SphParams {
             // NOTE: (h_ref/h)^3 (the old W/r form's scaling) overshoots by (s_ref/s) —
             // at 0.2 m it would run 25% hotter than the calibration.
             cohesion: wp.cohesion_strength * (Self::F32_H_REF_025 / h).powi(2),
+            tension: wp.tension_strength,
+            cohesion_gate: wp.cohesion_curvature_gate,
             diffusion: wp.diffusion,
         }
     }
@@ -225,6 +242,10 @@ pub struct WaterParticles {
     /// ... converted into `Rgba32Float` texels `[surface_height, depth, 0, 0]` where
     /// depth = surface - bilinear terrain height at the cell center.
     pub surface: Handle,
+    /// Curvature stream for the surface-tension force: per-surface-cell
+    /// `[tx, ty, tz, surf_height]` (inward pull vector for unit tension; height in m),
+    /// written by `surface_curvature` from `surface_max` once per tick (see `run_water`).
+    pub surface_tension: Handle,
     /// Debug splat: per-cell particle count (`u32`, atomics) ...
     pub splat_counts: Handle,
     /// ... converted into an `Rgba32Float` texel stream for the field overlay
@@ -474,6 +495,12 @@ pub(super) fn compute_density<F: Float + LaunchArg, I: Int + LaunchArg>(
     use_grid: u32,
     periodic: u32,
     floor_ghosts: u32,
+    // Curvature-gate stream (see `cohesion_gate`): one-tick-old `[tx, ty, tz, surf_y]`
+    // per surface cell; a 1-element dummy when `curv_thresh == 0` (the Rig never runs
+    // the surface stream).
+    surf: &[F],
+    curv_thresh: F,
+    surf_cells: usize,
 ) {
     let i = ABSOLUTE_POS_X as usize;
     if i >= num {
@@ -892,7 +919,72 @@ pub(super) fn compute_density<F: Float + LaunchArg, I: Int + LaunchArg>(
     // film/surface shell below, so a pair test on this keeps the tension in the skin
     // instead of squeezing the whole volume.
     cache[p + 2] = raw_rho / rho0;
-    cache[p + 3] = F::new(0.0_f32);
+    // Curvature-gate flag (cache[p+3] is otherwise unused): 1 when the particle sits in
+    // a surface cell whose heightfield kappa exceeds the cohesion gate threshold, else 0.
+    // One-tick-old stream (computed at the end of the previous tick); the cohesion pair
+    // test in `compute_force` reads it for free (same cache group as the raw-density
+    // gate). The test path (curv_thresh == 0) never reads `surf`.
+    if curv_thresh > F::new(0.0_f32) {
+        let cell_inv_s = F::cast_from(surf_cells as f32) / domain;
+        let sx = clamp(xi * cell_inv_s, F::new(0.0_f32), F::cast_from((surf_cells - 1) as f32));
+        let sz = clamp(zi * cell_inv_s, F::new(0.0_f32), F::cast_from((surf_cells - 1) as f32));
+        let si = (usize::cast_from(sx) + surf_cells * usize::cast_from(sz)) * 4;
+        let kx = surf[si];
+        let ky = surf[si + 1];
+        let kz = surf[si + 2];
+        if kx * kx + ky * ky + kz * kz > curv_thresh * curv_thresh {
+            cache[p + 3] = F::new(1.0_f32);
+        } else {
+            cache[p + 3] = F::new(0.0_f32);
+        }
+    }
+}
+
+/// Curvature-normalized surface-tension stream: reads the per-cell max-height field
+/// (`surface_max`; the AIR interface — the same stream Phase 3 renders, so wall
+/// truncation can never masquerade as a surface) and writes the per-cell inward-pull
+/// vector `[tx, ty, tz, surf_height]` where (tx,ty,tz) = -kappa * n_hat (n_hat = the
+/// outward air-side normal of the heightfield, kappa = mean curvature with a hill
+/// positive: hills get a downward pull, dips an upward one, and a FLAT surface gets
+/// exactly zero). `compute_force` applies `tension * w * (tx,ty,tz)` with w the
+/// interface-skin depth weight, so the force is localized to the surface skin AND
+/// zero in the bulk and on flat pools by construction. Central differences, clamped
+/// one-sided at the domain edge (the world wall).
+#[cube(launch_unchecked)]
+pub(super) fn surface_curvature<F: Float + LaunchArg, I: Int + LaunchArg>(
+    maxes: &[I],
+    out: &mut [F],
+    cell_inv: F,
+    cells: usize,
+) {
+    let i = ABSOLUTE_POS_X as usize;
+    if i >= cells * cells {
+        terminate!();
+    }
+    let cx = i % cells;
+    let cz = i / cells;
+    let xm = if cx > 0 { cx - 1 } else { 0usize };
+    let xp = if cx + 1 < cells { cx + 1 } else { cells - 1 };
+    let zm = if cz > 0 { cz - 1 } else { 0usize };
+    let zp = if cz + 1 < cells { cz + 1 } else { cells - 1 };
+    let mm = F::new(0.001_f32);
+    let hc = F::cast_from(usize::cast_from(maxes[cx + cz * cells])) * mm;
+    let hxm = F::cast_from(usize::cast_from(maxes[xm + cz * cells])) * mm;
+    let hxp = F::cast_from(usize::cast_from(maxes[xp + cz * cells])) * mm;
+    let hzm = F::cast_from(usize::cast_from(maxes[cx + zm * cells])) * mm;
+    let hzp = F::cast_from(usize::cast_from(maxes[cx + zp * cells])) * mm;
+    let zx = (hxp - hxm) * F::new(0.5_f32) * cell_inv;
+    let zz = (hzp - hzm) * F::new(0.5_f32) * cell_inv;
+    let zxx = (hxp - F::new(2.0_f32) * hc + hxm) * cell_inv * cell_inv;
+    let zzz = (hzp - F::new(2.0_f32) * hc + hzm) * cell_inv * cell_inv;
+    let base = F::new(1.0_f32) + zx * zx + zz * zz;
+    let kappa = -(zxx + zzz) / base.powf(F::new(1.5_f32));
+    let s = base.sqrt();
+    let o = i * 4;
+    out[o] = kappa * zx / s;
+    out[o + 1] = -kappa / s;
+    out[o + 2] = kappa * zz / s;
+    out[o + 3] = hc;
 }
 
 /// WCSPH accelerations: pressure gradient only (dense; viscosity added next).
@@ -926,6 +1018,14 @@ pub(super) fn compute_force<F: Float + LaunchArg, I: Int + LaunchArg>(
     num: usize,
     use_grid: u32,
     periodic: u32,
+    // Curvature tension (see `surface_curvature`): [tx, ty, tz, surf_y] per surface
+    // cell, the tension coefficient, and the surface cells per axis (the surface grid
+    // spans the whole domain, so cell size = domain / surf_cells). `surf` is a 1-element
+    // dummy when `tension == 0` (the Rig never runs the surface stream).
+    surf: &[F],
+    tension: F,
+    curv_thresh: F,
+    surf_cells: usize,
 ) {
     let i = ABSOLUTE_POS_X as usize;
     if i >= num {
@@ -1049,6 +1149,9 @@ pub(super) fn compute_force<F: Float + LaunchArg, I: Int + LaunchArg>(
                 if cohesion > F::new(0.0_f32)
                     && cache[p + 2] < F::new(0.95_f32)
                     && cache[pj + 2] < F::new(0.95_f32)
+                    && (curv_thresh <= F::new(0.0_f32)
+                        || cache[p + 3] > F::new(0.5_f32)
+                        || cache[pj + 3] > F::new(0.5_f32))
                 {
                     let f = cohesion * mass * mass * grad_mag;
                     ax = ax + f * dx;
@@ -1143,6 +1246,9 @@ pub(super) fn compute_force<F: Float + LaunchArg, I: Int + LaunchArg>(
                                     if cohesion > F::new(0.0_f32)
                                         && cache[p + 2] < F::new(0.95_f32)
                                         && cache[pj + 2] < F::new(0.95_f32)
+                                        && (curv_thresh <= F::new(0.0_f32)
+                                            || cache[p + 3] > F::new(0.5_f32)
+                                            || cache[pj + 3] > F::new(0.5_f32))
                                     {
                                         let f = cohesion * mass * mass * grad_mag;
                                         ax = ax + f * dx;
@@ -1156,6 +1262,29 @@ pub(super) fn compute_force<F: Float + LaunchArg, I: Int + LaunchArg>(
                 }
             }
         }
+    }
+
+    // Curvature-normalized surface tension: a per-particle body force (NO pair work —
+    // the kappa/normal lives in the per-cell stream). Pulls the interface skin toward
+    // the curvature center; kappa of a flat heightfield is exactly 0, so flat pools
+    // receive NO force (the property pair cohesion lacks — see the film diagnostic).
+    // w = interface-skin weight (1 at the surface, fading over ~1.5h below it): the
+    // force is localized to the top skin of each column and zero in the bulk.
+    if tension > F::new(0.0_f32) {
+        let cell_inv_s = F::cast_from(surf_cells as f32) / domain;
+        let sx = clamp(xi * cell_inv_s, F::new(0.0_f32), F::cast_from((surf_cells - 1) as f32));
+        let sz = clamp(zi * cell_inv_s, F::new(0.0_f32), F::cast_from((surf_cells - 1) as f32));
+        let si = (usize::cast_from(sx) + surf_cells * usize::cast_from(sz)) * 4;
+        let depth = surf[si + 3] - yi;
+        let w = if depth <= F::new(0.0_f32) {
+            F::new(1.0_f32)
+        } else {
+            (F::new(1.0_f32) - depth / (F::new(1.5_f32) * h)).max(F::new(0.0_f32))
+        };
+        let f = tension * w;
+        ax = ax + f * surf[si];
+        ay = ay + f * surf[si + 1];
+        az = az + f * surf[si + 2];
     }
 
     acc[p] = ax;
@@ -1549,6 +1678,16 @@ pub(super) fn particle_to_surface<F: Float + LaunchArg, I: Int + LaunchArg>(
     domain_size: F,
     cells: usize,
     num: usize,
+    // Height ceiling: the surface stream must only ever see the POOL's height range.
+    // (1) An escaped/flying particle (|v| up to the 40 m/s blast cap) at y = hundreds of
+    // meters would otherwise plant a 10^5-mm cell: the Phase-3 surface plane's triangles
+    // around it stretch into GIANT persistent spikes (the user's "elongated particles"),
+    // and the curvature stream sees a fake kappa ~ 10^3, so the tension force kicks the
+    // pool skin below it — the escape poisons BOTH the render and the physics. (2) A
+    // below-sea-level particle (terrain valleys go to -2 m) would cast f32 -> u32
+    // negative and WRAP (4.29e9 mm) — the same spike. The ceiling = the sim's own Y-cap
+    // (`max_particle_height + 2h`), so the stream's domain matches the grid's.
+    max_height: F,
 ) {
     let i = ABSOLUTE_POS_X as usize;
     if i >= num {
@@ -1566,7 +1705,8 @@ pub(super) fn particle_to_surface<F: Float + LaunchArg, I: Int + LaunchArg>(
         F::cast_from((cells - 1) as f32),
     );
     let cell = usize::cast_from(x) + usize::cast_from(z) * cells;
-    let enc = I::cast_from(pos[p + 1] * F::new(1000.0_f32));
+    let y = pos[p + 1].max(F::new(0.0_f32)).min(max_height);
+    let enc = I::cast_from(y * F::new(1000.0_f32));
     maxes[cell].fetch_max(enc);
 }
 
@@ -1769,7 +1909,7 @@ pub(super) fn launch_density(
     params: SphParams,
 ) {
     let SphParams {
-        h, h2, sigma, mass, rho0, rho_min_frac, b, gamma, diffusion,
+        h, h2, sigma, mass, rho0, rho_min_frac, b, gamma, diffusion, cohesion_gate,
         neighbor, domain, boundary, correction, ..
     } = params;
     let dim = LAUNCH_DIM;
@@ -1807,6 +1947,9 @@ pub(super) fn launch_density(
             neighbor as u32,
             boundary as u32,
             correction as u32,
+            BufferArg::from_raw_parts(p.surface_tension.clone(), p.cells * p.cells * 4),
+            cohesion_gate,
+            p.cells,
         );
     }
 }
@@ -1823,7 +1966,7 @@ pub(super) fn launch_force(
     params: SphParams,
 ) {
     let SphParams {
-        h, h2, sigma, mass, alpha, speed_of_sound, xsph, cohesion,
+        h, h2, sigma, mass, alpha, speed_of_sound, xsph, cohesion, tension, cohesion_gate,
         neighbor, domain, boundary, ..
     } = params;
     let dim = LAUNCH_DIM;
@@ -1857,6 +2000,10 @@ pub(super) fn launch_force(
             p.num,
             neighbor as u32,
             boundary as u32,
+            BufferArg::from_raw_parts(p.surface_tension.clone(), p.cells * p.cells * 4),
+            tension,
+            cohesion_gate,
+            p.cells,
         );
     }
 }
@@ -2231,6 +2378,42 @@ pub fn setup_water(
     let surface_max = client.empty(splat_cells * splat_cells * core::mem::size_of::<u32>());
     let surface =
         client.empty(splat_cells * splat_cells * 4 * core::mem::size_of::<f32>());
+    // Curvature stream, primed once (surface_clear -> surface_curvature below) so the
+    // first force pass reads a well-defined "no surface" vector (kappa = 0 everywhere)
+    // instead of undefined memory.
+    let surface_tension =
+        client.empty(splat_cells * splat_cells * 4 * core::mem::size_of::<f32>());
+
+    // Prime the curvature stream with a "no surface" state (all-zero maxes -> kappa 0
+    // everywhere), so the first force pass with tension > 0 reads defined values (the
+    // surface stream starts filling on the first run_water tick).
+    {
+        let dim = LAUNCH_DIM;
+        unsafe {
+            surface_clear::launch_unchecked::<u32>(
+                client,
+                CubeCount::Static(
+                    (splat_cells * splat_cells).div_ceil(dim as usize) as u32, 1, 1,
+                ),
+                CubeDim::new_1d(dim),
+                BufferArg::from_raw_parts(surface_max.clone(), splat_cells * splat_cells),
+                splat_cells * splat_cells,
+            );
+            surface_curvature::launch_unchecked::<f32, u32>(
+                client,
+                CubeCount::Static(
+                    (splat_cells * splat_cells).div_ceil(dim as usize) as u32, 1, 1,
+                ),
+                CubeDim::new_1d(dim),
+                BufferArg::from_raw_parts(surface_max.clone(), splat_cells * splat_cells),
+                BufferArg::from_raw_parts(
+                    surface_tension.clone(), splat_cells * splat_cells * 4,
+                ),
+                crate::domain::SIZE_F32.x / splat_cells as f32,
+                splat_cells,
+            );
+        }
+    }
 
     commands.insert_resource(WaterParticles {
         num,
@@ -2262,6 +2445,7 @@ pub fn setup_water(
         splat,
         surface_max,
         surface,
+        surface_tension,
         cells: splat_cells,
         current_is_b: false,
         grid_primed: AtomicBool::new(false),
@@ -2456,6 +2640,7 @@ pub fn run_water(
     field_vis_gpu.particles.offset = particle_off;
     field_vis_gpu.particles.count = p.num as u32;
 
+
     // Phase 3 surface: clear the per-cell max, scatter particle heights (integer atomic
     // max; the `cubecl::Atomic` only supports integer ops), decode to texels with the
     // depth vs the terrain, and publish for the renderer (copied every frame by
@@ -2477,6 +2662,19 @@ pub fn run_water(
             crate::domain::SIZE_F32.x,
             p.cells,
             p.num,
+            wp.max_particle_height + 2.0 * (wp.particle_spacing * wp.smoothing_ratio),
+        );
+        // Curvature tension stream: kappa + inward normal per surface cell (the air
+        // interface; consumed by the NEXT tick's force passes — a one-tick lag is
+        // irrelevant for a leveller).
+        surface_curvature::launch_unchecked::<f32, u32>(
+            client,
+            CubeCount::Static(cells_sq.div_ceil(dim as usize) as u32, 1, 1),
+            CubeDim::new_1d(dim),
+            BufferArg::from_raw_parts(p.surface_max.clone(), p.cells * p.cells),
+            BufferArg::from_raw_parts(p.surface_tension.clone(), p.cells * p.cells * 4),
+            crate::domain::SIZE_F32.x / p.cells as f32,
+            p.cells,
         );
         surface_to_texels::launch_unchecked::<f32, u32>(
             client,

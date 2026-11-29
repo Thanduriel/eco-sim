@@ -38,7 +38,19 @@
             &wgpu::DeviceDescriptor {
                 label: Some("eco-sim water tests"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::default(),
+                // `wgpu::Limits::default()` is the WEBGPU default of 8 storage buffers
+                // per shader stage — NOT a hardware limit (this machine's driver reports
+                // 524,288 for the app device, which Bevy requests via the adapter's
+                // limits under the default `Functionality` priority). The standalone
+                // headless device was historically created with the default, which made
+                // every kernel have to fit ∈ 7 slice args ("wgpu's max is 8" note in
+                // AGENTS.md was about THIS device, not the app). Raise it here so the
+                // harness matches the app's real capability and 9+ binding kernels are
+                // testable (see `nine_storage_slices_launch`).
+                required_limits: wgpu::Limits {
+                    max_storage_buffers_per_shader_stage: 16,
+                    ..wgpu::Limits::default()
+                },
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
                 memory_hints: wgpu::MemoryHints::default(),
                 trace: wgpu::Trace::Off,
@@ -56,6 +68,69 @@
             cubecl::wgpu::try_init_device(setup, cubecl::wgpu::RuntimeOptions::default())
                 .ok()?;
         Some(cubecl::Device::from(dev).client())
+    }
+
+    /// Storage-binding regression probe (see `test_gpu_client`'s limits comment): nine
+    /// slice args (+ cubecl's internal binding = 10 storage bindings) MUST launch and
+    /// run on the harness device. This used to fail with "Too many bindings of type
+    /// StorageBuffers, limit is 8" — the WebGPU default the old device requested.
+    #[cube(launch_unchecked)]
+    fn nine_slices_probe<F: Float + LaunchArg>(
+        a: &[F],
+        b: &[F],
+        c: &[F],
+        d: &[F],
+        e: &[F],
+        f: &[F],
+        g: &[F],
+        h: &[F],
+        out: &mut [F],
+        num: usize,
+    ) {
+        let i = ABSOLUTE_POS_X as usize;
+        if i < num {
+            out[i] = a[i] + b[i] + c[i] + d[i] + e[i] + f[i] + g[i] + h[i];
+        }
+    }
+
+    /// GPU-only: the harness device must accept 9 storage slices (10 bindings) now.
+    #[test]
+    fn nine_storage_slices_launch() {
+        let Some(client) = test_gpu_client() else {
+            eprintln!("no GPU adapter; nine-slice probe skipped");
+            return;
+        };
+        let n = 8usize;
+        let alloc = |v: f32| {
+            let h = client.empty(n * core::mem::size_of::<f32>());
+            let d = vec![v; n];
+            client
+                .write(&h, cubecl::bytes::Bytes::from_bytes_vec(f32::as_bytes(&d).to_vec()));
+            h
+        };
+        let bufs: Vec<Handle> = (0..8).map(|i| alloc(i as f32 + 1.0)).collect();
+        let out = alloc(0.0);
+        unsafe {
+            nine_slices_probe::launch_unchecked::<f32>(
+                &client,
+                CubeCount::Static(n.div_ceil(LAUNCH_DIM as usize) as u32, 1, 1),
+                CubeDim::new_1d(LAUNCH_DIM),
+                BufferArg::from_raw_parts(bufs[0].clone(), n),
+                BufferArg::from_raw_parts(bufs[1].clone(), n),
+                BufferArg::from_raw_parts(bufs[2].clone(), n),
+                BufferArg::from_raw_parts(bufs[3].clone(), n),
+                BufferArg::from_raw_parts(bufs[4].clone(), n),
+                BufferArg::from_raw_parts(bufs[5].clone(), n),
+                BufferArg::from_raw_parts(bufs[6].clone(), n),
+                BufferArg::from_raw_parts(bufs[7].clone(), n),
+                BufferArg::from_raw_parts(out.clone(), n),
+                n,
+            );
+        }
+        bevy::tasks::block_on(client.sync()).unwrap();
+        let got = f32::from_bytes(&client.read_one_unchecked(out)).to_vec();
+        let expect = vec![(1..=8).map(|k| k as f32).sum::<f32>(); n];
+        assert_eq!(got, expect, "nine-slice kernel must return the sum of all eight inputs");
     }
 
     /// Runs `f` on the CPU runtime and, when a GPU is available, on the GPU runtime.
@@ -189,6 +264,8 @@
                 correction: self.correction,
                 xsph: self.xsph,
                 cohesion: 0.0,
+                tension: 0.0,
+                cohesion_gate: 0.0,
                 // The Rig's calibration scales δ by c₀·dt before passing it on.
                 diffusion: self.diffusion * dt * self.sound_speed,
             };
@@ -229,6 +306,7 @@
                 splat: self.grid_scan.clone(),
                 surface_max: self.grid_scan.clone(),
                 surface: self.grid_scan.clone(),
+                surface_tension: self.grid_scan.clone(),
                 cells: 1,
                 current_is_b: self.use_b,
                 grid_primed: AtomicBool::new(false),
@@ -1071,6 +1149,7 @@
             splat: pos_h.clone(),
             surface_max: pos_h.clone(),
             surface: pos_h.clone(),
+            surface_tension: pos_h.clone(),
             cells: 1,
             current_is_b: false,
             grid_primed: AtomicBool::new(false),
@@ -1192,6 +1271,7 @@
             splat: alloc(1),
             surface_max: alloc_u(1),
             surface: alloc(1),
+            surface_tension: alloc(1),
             cells: 1,
             current_is_b: false,
             grid_primed: AtomicBool::new(false),
@@ -1355,6 +1435,7 @@
             splat: alloc(1),
             surface_max: alloc_u(1),
             surface: alloc(1),
+            surface_tension: alloc(1),
             cells: 1,
             current_is_b: false,
             grid_primed: AtomicBool::new(false),
@@ -1380,6 +1461,8 @@
             correction: BoundaryCorrection::Off,
             xsph: 0.2,
             cohesion: 0.0,
+            tension: 0.0,
+            cohesion_gate: 0.0,
             diffusion: 0.0,
         };
         for st in 0..40usize {
@@ -1457,6 +1540,7 @@
             (0.25f32, 1.0 / 480.0, "0.25 spacing, 8 substeps (c0 dt/h = 0.256)"),
             (0.25f32, 1.0 / 240.0, "0.25 spacing, 4 substeps (c0 dt/h = 0.513)"),
             (0.20f32, 1.0 / 240.0, "0.20 spacing, 4 substeps (c0 dt/h = 0.641)"),
+            (0.20f32, 1.0 / 360.0, "0.20 spacing, 6 substeps (c0 dt/h = 0.427)"),
             (0.5f32, 1.0 / 240.0, "0.50 spacing, 4 substeps (old calibration)"),
         ];
         for (spacing, dt, label) in cases {
@@ -1543,11 +1627,12 @@
                 cells_y,
                 cells_z,
                 cell_inv: 1.0 / cell_size,
-                splat_counts: alloc_u(1),
-                splat: alloc(1),
-                surface_max: alloc_u(1),
-                surface: alloc(1),
-                cells: 1,
+                splat_counts: alloc_u(256 * 256),
+                splat: alloc(256 * 256 * 4),
+                surface_max: alloc_u(256 * 256),
+                surface: alloc(256 * 256 * 4),
+                surface_tension: alloc(256 * 256 * 4),
+                cells: 256,
                 current_is_b: false,
                 grid_primed: AtomicBool::new(false),
                 eval_current: false,
@@ -1570,6 +1655,38 @@
                     sph_substep(
                         &client, &p, pa, va, pb, vb, &p.state_a, &p.acc_a, &p.rho_prev, dt, sph,
                     );
+                    // Surface tension stream (the curvature force needs the per-cell
+                    // max height; replicates `run_water`'s stream, per step).
+                    unsafe {
+                        let cells_sq = 256usize * 256;
+                        surface_clear::launch_unchecked::<u32>(
+                            &client,
+                            CubeCount::Static(cells_sq.div_ceil(LAUNCH_DIM as usize) as u32, 1, 1),
+                            CubeDim::new_1d(LAUNCH_DIM),
+                            BufferArg::from_raw_parts(p.surface_max.clone(), cells_sq),
+                            cells_sq,
+                        );
+                        particle_to_surface::launch_unchecked::<f32, u32>(
+                            &client,
+                            CubeCount::Static(p.num.div_ceil(LAUNCH_DIM as usize) as u32, 1, 1),
+                            CubeDim::new_1d(LAUNCH_DIM),
+                            BufferArg::from_raw_parts(pb.clone(), p.num * 4),
+                            BufferArg::from_raw_parts(p.surface_max.clone(), cells_sq),
+                            crate::domain::SIZE_F32.x,
+                            256,
+                            p.num,
+                            8.0 + 2.0 * (0.2 * 1.3),
+                        );
+                        surface_curvature::launch_unchecked::<f32, u32>(
+                            &client,
+                            CubeCount::Static(cells_sq.div_ceil(LAUNCH_DIM as usize) as u32, 1, 1),
+                            CubeDim::new_1d(LAUNCH_DIM),
+                            BufferArg::from_raw_parts(p.surface_max.clone(), cells_sq),
+                            BufferArg::from_raw_parts(p.surface_tension.clone(), cells_sq * 4),
+                            crate::domain::SIZE_F32.x / 256.0,
+                            256,
+                        );
+                    }
                 }
                 // Flush the queue before the readback: read_one_unchecked may return a
                 // queued snapshot otherwise (the split series vs final values disagreed
@@ -1715,22 +1832,42 @@
         let terr_h = alloc(gx * gx);
         write(&terr_h, &terrain);
 
-        // (label, layers, rho_min_frac, alpha, xsph, friction, cohesion)
+        // (label, layers, rho_min_frac, alpha, xsph, friction, cohesion, tension)
         // Pinned at the 0.25 m / h = 0.325 calibration geometry (the cohesion map in
         // AGENTS.md is anchored there). The 0.0125 row = the new 0.20 m production
         // default's strength: `cohesion_strength 0.008 x (h_ref/h)^2 = 0.0125` — the
-        // normalization guarantees the same physical pair force at 0.2 m.
-        let cases: [(&str, usize, f32, f32, f32, f32, f32); 8] = [
-            ("1 layer, production", 1, 1.0, 0.3, 0.2, 3.0, 0.0),
-            ("1 layer, cohesion 0.005", 1, 1.0, 0.3, 0.2, 3.0, 0.005),
-            ("1 layer, cohesion 0.0125 (0.2 m default)", 1, 1.0, 0.3, 0.2, 3.0, 0.0125),
-            ("1 layer, cohesion 0.02", 1, 1.0, 0.3, 0.2, 3.0, 0.02),
-            ("1 layer, cohesion 0.08", 1, 1.0, 0.3, 0.2, 3.0, 0.08),
-            ("2 layers, production", 2, 1.0, 0.3, 0.2, 3.0, 0.0),
-            ("1 layer, tension 0.97", 1, 0.97, 0.3, 0.2, 3.0, 0.0),
-            ("1 layer, low viscosity", 1, 1.0, 0.15, 0.0, 1.0, 0.0),
+        // normalization guarantees the same physical pair force at 0.2 m. The tension
+        // rows isolate the curvature force (which by construction has ZERO force on a
+        // flat surface, so the film should contract/bead WITHOUT the breathing the
+        // strong-cohesion rows show: mean|v| low while area drops and layers rise).
+        // (label, layers, rho_min_frac, alpha, xsph, friction, cohesion, tension, gate)
+        // Pinned at the 0.25 m / h = 0.325 calibration geometry (the cohesion map in
+        // AGENTS.md is anchored there; the 0.0125 row = the 0.2 m production default's
+        // effective strength). The gate rows are the curvature-GATED cohesion: the gate
+        // should kill the fast-cohesion breathing (interior creep) while keeping the
+        // rim/bead contraction.
+        let cases: [(&str, usize, f32, f32, f32, f32, f32, f32, f32); 19] = [
+            ("1 layer, production", 1, 1.0, 0.3, 0.2, 3.0, 0.0, 0.0, 0.0),
+            ("1 layer, cohesion 0.005", 1, 1.0, 0.3, 0.2, 3.0, 0.005, 0.0, 0.0),
+            ("1 layer, cohesion 0.0125 (0.2 m default)", 1, 1.0, 0.3, 0.2, 3.0, 0.0125, 0.0, 0.0),
+            ("1 layer, cohesion 0.02", 1, 1.0, 0.3, 0.2, 3.0, 0.02, 0.0, 0.0),
+            ("1 layer, cohesion 0.08", 1, 1.0, 0.3, 0.2, 3.0, 0.08, 0.0, 0.0),
+            ("1 layer, tension 0.05", 1, 1.0, 0.3, 0.2, 3.0, 0.008, 0.05, 0.0),
+            ("1 layer, tension 0.15", 1, 1.0, 0.3, 0.2, 3.0, 0.008, 0.15, 0.0),
+            ("1 layer, tension 0.30", 1, 1.0, 0.3, 0.2, 3.0, 0.008, 0.30, 0.0),
+            ("1 layer, cohesion 0.02 + tension 0.3", 1, 1.0, 0.3, 0.2, 3.0, 0.02, 0.30, 0.0),
+            ("1 layer, cohesion 0.08 + tension 0.5", 1, 1.0, 0.3, 0.2, 3.0, 0.08, 0.50, 0.0),
+            ("1 layer, tension 1.0", 1, 1.0, 0.3, 0.2, 3.0, 0.0125, 1.0, 0.0),
+            ("1 layer, tension 2.0", 1, 1.0, 0.3, 0.2, 3.0, 0.0, 2.0, 0.0),
+            ("1 layer, tension 4.0", 1, 1.0, 0.3, 0.2, 3.0, 0.0, 4.0, 0.0),
+            ("1 layer, tension 0.5 + cohesion 0.0125", 1, 1.0, 0.3, 0.2, 3.0, 0.0125, 0.5, 0.0),
+            ("2 layers, production", 2, 1.0, 0.3, 0.2, 3.0, 0.0, 0.0, 0.0),
+            ("1 layer, low viscosity", 1, 1.0, 0.15, 0.0, 1.0, 0.0, 0.0, 0.0),
+            ("1 layer, cohesion 0.02 + gate 1.0 + tension 0.5", 1, 1.0, 0.3, 0.2, 3.0, 0.02, 0.5, 1.0),
+            ("1 layer, cohesion 0.08 + gate 1.0 + tension 0.5", 1, 1.0, 0.3, 0.2, 3.0, 0.08, 0.5, 1.0),
+            ("1 layer, cohesion 0.05 + gate 0.5 + tension 0.5", 1, 1.0, 0.3, 0.2, 3.0, 0.05, 0.5, 0.5),
         ];
-        for (label, layers, rmin, alpha, xsph, friction, cohesion) in cases {
+        for (label, layers, rmin, alpha, xsph, friction, cohesion, tension, gate) in cases {
             let (nx, nz) = (64usize, 64usize);
             let num = nx * nz * layers;
             let mut pos = Vec::with_capacity(num * 4);
@@ -1782,11 +1919,12 @@
                 cells_y,
                 cells_z,
                 cell_inv: 1.0 / cell,
-                splat_counts: alloc_u(1),
-                splat: alloc(1),
-                surface_max: alloc_u(1),
-                surface: alloc(1),
-                cells: 1,
+                splat_counts: alloc_u(256 * 256),
+                splat: alloc(256 * 256 * 4),
+                surface_max: alloc_u(256 * 256),
+                surface: alloc(256 * 256 * 4),
+                surface_tension: alloc(256 * 256 * 4),
+                cells: 256,
                 current_is_b: false,
                 grid_primed: AtomicBool::new(false),
                 eval_current: false,
@@ -1797,6 +1935,8 @@
             sph.xsph = xsph;
             sph.friction = friction;
             sph.cohesion = cohesion;
+            sph.tension = tension;
+            sph.cohesion_gate = gate;
             let steps = 1500usize;
             for st in 0..steps {
                 let (pa, va, pb, vb) = if st % 2 == 0 {
@@ -1807,7 +1947,59 @@
                 sph_substep(
                     &client, &p, pa, va, pb, vb, &p.state_a, &p.acc_a, &p.rho_prev, dt, sph,
                 );
+                // Surface tension stream (the curvature force needs the per-cell
+                // max height; replicates `run_water`'s stream, per step).
+                unsafe {
+                    let cells_sq = 256usize * 256;
+                    surface_clear::launch_unchecked::<u32>(
+                        &client,
+                        CubeCount::Static(cells_sq.div_ceil(LAUNCH_DIM as usize) as u32, 1, 1),
+                        CubeDim::new_1d(LAUNCH_DIM),
+                        BufferArg::from_raw_parts(p.surface_max.clone(), cells_sq),
+                        cells_sq,
+                    );
+                    particle_to_surface::launch_unchecked::<f32, u32>(
+                        &client,
+                        CubeCount::Static(p.num.div_ceil(LAUNCH_DIM as usize) as u32, 1, 1),
+                        CubeDim::new_1d(LAUNCH_DIM),
+                        BufferArg::from_raw_parts(pb.clone(), p.num * 4),
+                        BufferArg::from_raw_parts(p.surface_max.clone(), cells_sq),
+                        crate::domain::SIZE_F32.x,
+                        256,
+                        p.num,
+                        8.0 + 2.0 * (0.2 * 1.3),
+                    );
+                    surface_curvature::launch_unchecked::<f32, u32>(
+                        &client,
+                        CubeCount::Static(cells_sq.div_ceil(LAUNCH_DIM as usize) as u32, 1, 1),
+                        CubeDim::new_1d(LAUNCH_DIM),
+                        BufferArg::from_raw_parts(p.surface_max.clone(), cells_sq),
+                        BufferArg::from_raw_parts(p.surface_tension.clone(), cells_sq * 4),
+                        crate::domain::SIZE_F32.x / 256.0,
+                        256,
+                    );
+                }
             }
+            // Curvature-stream snapshot per case (max |kappa| components + the number
+            // of cells above the 1.0 cohesion-gate threshold): documents what the film
+            // actually looks like to the curvature gate on this geometry (a nearly-flat
+            // dish film stays everywhere below threshold — the gate keeps it calm).
+            let kb = client.read_one_unchecked(p.surface_tension.clone());
+            let ks = f32::from_bytes(&kb).to_vec();
+            let mut max_kx = 0.0f32;
+            let mut max_ky = 0.0f32;
+            let mut max_kz = 0.0f32;
+            let mut n_curved = 0usize;
+            for ci in 0..256usize * 256 {
+                let (kx, ky, kz) = (ks[ci * 4], ks[ci * 4 + 1], ks[ci * 4 + 2]);
+                max_kx = max_kx.max(kx.abs());
+                max_ky = max_ky.max(ky.abs());
+                max_kz = max_kz.max(kz.abs());
+                if kx * kx + ky * ky + kz * kz > 1.0 {
+                    n_curved += 1;
+                }
+            }
+            eprintln!("PROBE [{label}] max|kappa| comps = ({max_kx:.2}, {max_ky:.2}, {max_kz:.2}), curved cells = {n_curved}");
             let vel_b = client.read_one_unchecked(p.vel_a.clone());
             let v = f32::from_bytes(&vel_b).to_vec();
             let pos_b = client.read_one_unchecked(p.pos_a.clone());
@@ -1896,6 +2088,7 @@
             cell_inv: 1.0,
             splat_counts: ch.clone(), splat: ch.clone(),
             surface_max: ch.clone(), surface: ch.clone(),
+            surface_tension: ch.clone(),
             cells: 1, current_is_b: false,
             grid_primed: AtomicBool::new(false), eval_current: false,
         };
@@ -2033,6 +2226,7 @@
                 splat: alloc(1),
                 surface_max: alloc_u(1),
                 surface: alloc(1),
+                surface_tension: alloc(1),
                 cells: 1,
                 current_is_b: false,
                 grid_primed: AtomicBool::new(false),
@@ -2061,6 +2255,8 @@
             correction: BoundaryCorrection::Off,
             xsph: 0.2,
             cohesion: 0.0,
+            tension: 0.0,
+            cohesion_gate: 0.0,
             diffusion: 0.0,
         };
         let sph_grid = SphParams {
@@ -2251,6 +2447,7 @@
                 splat: splat_h.clone(),
                 surface_max: surf_max_h.clone(),
                 surface: surf_h.clone(),
+                surface_tension: client.empty(cells_sq * 4 * core::mem::size_of::<f32>()),
                 cells: splat_cells,
                 current_is_b: false,
                 grid_primed: AtomicBool::new(false),
@@ -2309,6 +2506,9 @@
                     tx, ty, h, h2, sigma, mass, diffusion, rho0, rho_min_frac, b, gamma,
                     cell_inv, domain, cells_x, cells_y, cells_z, num,
                     neighbor as u32, boundary as u32, correction as u32,
+                    BufferArg::from_raw_parts(surf_h.clone(), cells_sq * 4),
+                    0.0_f32,
+                    splat_cells,
                 );
                 compute_force::launch_unchecked::<f32, u32>(
                     &client, CubeCount::Static(wgs(num), 1, 1), CubeDim::new_1d(dim),
@@ -2321,6 +2521,10 @@
                     BufferArg::from_raw_parts(delta_h.clone(), num * 4),
                     h, h2, sigma, mass, alpha, speed_of_sound, xsph, 0.0, cell_inv, domain,
                     cells_x, cells_y, cells_z, num, neighbor as u32, boundary as u32,
+                    BufferArg::from_raw_parts(surf_h.clone(), cells_sq * 4),
+                    0.0_f32,
+                    0.0_f32,
+                    splat_cells,
                 );
                 integrate_half::launch_unchecked::<f32>(
                     &client, CubeCount::Static(wgs(num), 1, 1), CubeDim::new_1d(dim),
@@ -2359,6 +2563,7 @@
                     BufferArg::from_raw_parts(pos_h.clone(), num * 4),
                     BufferArg::from_raw_parts(surf_max_h.clone(), cells_sq),
                     crate::domain::SIZE_F32.x, splat_cells, num,
+                    8.0 + 2.0 * (0.2 * 1.3),
                 );
             }
             bevy::tasks::block_on(client.sync()).unwrap();
@@ -2424,6 +2629,9 @@
                     tx, ty, h, h2, sigma, mass, diffusion, rho0, rho_min_frac, b, gamma,
                     cell_inv, domain, cells_x, cells_y, cells_z, num,
                     neighbor as u32, boundary as u32, correction as u32,
+                    BufferArg::from_raw_parts(surf_h.clone(), cells_sq * 4),
+                    0.0_f32,
+                    splat_cells,
                 );
             });
             let t_f = bench(&client, ITERS, |c| unsafe {
@@ -2438,6 +2646,10 @@
                     BufferArg::from_raw_parts(delta_h.clone(), num * 4),
                     h, h2, sigma, mass, alpha, speed_of_sound, xsph, 0.0, cell_inv, domain,
                     cells_x, cells_y, cells_z, num, neighbor as u32, boundary as u32,
+                    BufferArg::from_raw_parts(surf_h.clone(), cells_sq * 4),
+                    0.0_f32,
+                    0.0_f32,
+                    splat_cells,
                 );
             });
             let t_i = bench(&client, ITERS, |c| unsafe {
@@ -2501,6 +2713,7 @@
                     BufferArg::from_raw_parts(pos_h.clone(), num * 4),
                     BufferArg::from_raw_parts(surf_max_h.clone(), cells_sq),
                     crate::domain::SIZE_F32.x, splat_cells, num,
+                    8.0 + 2.0 * (0.2 * 1.3),
                 );
                 surface_to_texels::launch_unchecked::<f32, u32>(
                     c, CubeCount::Static(wgs(cells_sq), 1, 1), CubeDim::new_1d(dim),
@@ -2541,6 +2754,13 @@
                         BufferArg::from_raw_parts(cur.clone(), num * 4),
                         BufferArg::from_raw_parts(surf_max_h.clone(), cells_sq),
                         crate::domain::SIZE_F32.x, splat_cells, num,
+                        8.0 + 2.0 * (0.2 * 1.3),
+                    );
+                    surface_curvature::launch_unchecked::<f32, u32>(
+                        c, CubeCount::Static(wgs(cells_sq), 1, 1), CubeDim::new_1d(dim),
+                        BufferArg::from_raw_parts(surf_max_h.clone(), cells_sq),
+                        BufferArg::from_raw_parts(p.surface_tension.clone(), cells_sq * 4),
+                        crate::domain::SIZE_F32.x / splat_cells as f32, splat_cells,
                     );
                 }
             });
@@ -2662,6 +2882,7 @@
                 splat: alloc(1),
                 surface_max: alloc_u(1),
                 surface: alloc(1),
+                surface_tension: alloc(1),
                 cells: 1,
                 current_is_b: false,
                 grid_primed: AtomicBool::new(false),
@@ -2717,6 +2938,8 @@
                 correction: BoundaryCorrection::Off,
                 xsph: 0.2,
                 cohesion: 0.0,
+                tension: 0.0,
+                cohesion_gate: 0.0,
                 diffusion,
             };
             let reference = mk();
@@ -2912,6 +3135,9 @@
                 gx, gx, h, h2, sigma, mass, 0.0, rho0, 1.0, b, gamma,
                 1.0 / (2.0 * h), 64.0, 1, 1, 1, num,
                 0, 0, 1,
+                BufferArg::from_raw_parts(alloc(4), 4),
+                0.0_f32,
+                1,
             );
         }
         // New (cached) force and old (inline) force on the identical state.
@@ -2929,6 +3155,10 @@
                 BufferArg::from_raw_parts(alloc(4), 4),
                 h, h2, sigma, mass, alpha, 40.0, 0.0, 0.0, 1.0 / (2.0 * h), 64.0,
                 1, 1, 1, num, 0, 0,
+                BufferArg::from_raw_parts(alloc(4), 4),
+                0.0_f32,
+                0.0_f32,
+                1,
             );
             probe_force_old::launch_unchecked::<f32, u32>(
                 client,

@@ -101,6 +101,18 @@ pub struct WaterParameters {
     /// free surfaces and films see the imbalance), so it does NOT change the pressure
     /// balance but stops a 1-2 layer film from spreading into an inert granular skin.
     pub cohesion_strength: f32,
+    /// SPH: curvature-normalized surface tension (0 = off). The per-cell heightfield
+    /// curvature (air interface) pulls the surface skin toward the curvature center —
+    /// ZERO on flat surfaces (a flat pool's kappa is exactly 0), which is the property
+    /// pair cohesion lacks and the reason strong cohesion makes flat pools breathe.
+    /// Tension is the leveller/bead-holder; cohesion is the film-holder. F4-tunable.
+    pub tension_strength: f32,
+    /// SPH: curvature gate for the pair cohesion (1/m; 0 = off). Cohesion pairs engage
+    /// only when EITHER particle sits in a surface cell whose heightfield kappa exceeds
+    /// this threshold — the film rim/beads get the strong contraction, the flat interior
+    /// is left alone (the fix for the strong-cohesion breathing, an in-plane interior
+    /// creep that vertical kappa-tension cannot damp; see `film_pooling_diagnostic`).
+    pub cohesion_curvature_gate: f32,
     /// SPH: delta-SPH density diffusion coefficient (0 = off). Test-validated 0.0.
     pub diffusion: f32,
     /// SPH: Tait exponent gamma.
@@ -154,7 +166,9 @@ impl Default for WaterParameters {
             gamma: 7.0,
             viscosity_alpha: 0.3,
             xsph: 0.2,
-            cohesion_strength: 0.008,
+            cohesion_strength: 0.02,
+            tension_strength: 0.5,
+            cohesion_curvature_gate: 1.0,
             diffusion: 0.0,
             stiffness_clamp: 0.1,
             smoothing_ratio: 1.3,

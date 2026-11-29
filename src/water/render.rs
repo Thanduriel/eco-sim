@@ -19,9 +19,14 @@
 //! material samples the resulting texture directly.
 
 use bevy::{
-    pbr::Material,
+    pbr::{Material, MaterialPipeline, MaterialPipelineKey},
     prelude::*,
-    render::render_resource::{AsBindGroup, ShaderType},
+    render::{
+        mesh::MeshVertexBufferLayoutRef,
+        render_resource::{
+            AsBindGroup, RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError,
+        },
+    },
     shader::ShaderRef,
 };
 
@@ -29,8 +34,8 @@ use crate::{domain, gpu, parameters, terrain};
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::NoFrustumCulling;
 use bevy::light::NotShadowCaster;
-use bevy::render::mesh::Indices;
-use bevy::render::render_resource::PrimitiveTopology;
+use bevy::render::mesh::{Indices, MeshVertexAttribute};
+use bevy::render::render_resource::{PrimitiveTopology, VertexFormat};
 use bevy::render::storage::ShaderBuffer;
 
 /// Handle created in [`setup_water_surface`], kept for the uniform-refresh system.
@@ -164,6 +169,15 @@ pub fn update_water_surface_uniform(
 
 const PARTICLE_SHADER_PATH: &str = "shaders/particles.wesl";
 
+/// Per-vertex particle index (same value for all 4 corners of a quad). The shader must
+/// NOT decode the particle index from `vertex_index`: on backends that fold
+/// `base_vertex` into `vertex_index` (Vulkan), the merged-buffer draw offsets the raw
+/// index by a non-multiple-of-4, so `vertex_index / 4` assigns a quad's two triangles
+/// to DIFFERENT particles (the sliver-triangle "beam" artifact). Attributes are fetched
+/// through the same (index + base_vertex) transform, so they are always correct.
+const PARTICLE_IDX: MeshVertexAttribute =
+    MeshVertexAttribute::new("particle_idx", 55555, VertexFormat::Float32);
+
 /// Uniform for `particles.wesl` (16 bytes, 16-byte aligned).
 #[derive(Clone, Copy, Default, Debug, ShaderType)]
 pub struct ParticleUniform {
@@ -197,6 +211,26 @@ impl Material for ParticleMaterial {
 
     fn alpha_mode(&self) -> AlphaMode {
         AlphaMode::Blend
+    }
+
+    /// The default mesh pipeline only carries the well-known attributes (position,
+    /// normal, UVs, ...) at their fixed locations. This shader also reads the custom
+    /// per-vertex `particle_idx` attribute, so the vertex buffer layout must be replaced
+    /// with one that includes it (Bevy's documented pattern for custom attributes).
+    fn specialize(
+        _pipeline: &MaterialPipeline,
+        descriptor: &mut RenderPipelineDescriptor,
+        layout: &MeshVertexBufferLayoutRef,
+        _key: MaterialPipelineKey<Self>,
+    ) -> Result<(), SpecializedMeshPipelineError> {
+        let vertex_layout = layout.0.get_layout(&[
+            Mesh::ATTRIBUTE_POSITION.at_shader_location(0),
+            Mesh::ATTRIBUTE_NORMAL.at_shader_location(1),
+            Mesh::ATTRIBUTE_UV_0.at_shader_location(2),
+            PARTICLE_IDX.at_shader_location(3),
+        ])?;
+        descriptor.vertex.buffers = vec![vertex_layout];
+        Ok(())
     }
 }
 
@@ -232,8 +266,17 @@ pub fn setup_particles(
     }
     let capacity = wp.max_particles.max(blob_num);
 
-    // Quad list: 4 vertices per particle. The shader decodes quad = vertex_index / 4,
-    // corner = vertex_index % 4, and displaces the corner onto the particle position.
+    // Quad list: 4 vertices per particle. The particle index is carried as a
+    // per-vertex ATTRIBUTE (same value for all 4 corners of a quad), and the corner
+    // offset comes from the per-vertex `position` attribute. The shader therefore does
+    // NOT decode anything from `vertex_index` — on Vulkan (and other backends that fold
+    // `base_vertex` into `vertex_index`), `vertex_index` is the raw index PLUS the
+    // mesh's offset in Bevy's merged vertex buffer — an offset that is not a multiple of
+    // 4. Decoding `quad = vertex_index / 4` then made quad q's second triangle
+    // (indices 4q, 4q+2, 4q+3) decode to DIFFERENT particles: every quad rendered one
+    // half-quad at its own particle + a sliver triangle BETWEEN TWO PARTICLES, chaining
+    // along the buffer order into the long thin "beam" ribbons. Attributes are fetched
+    // through the same (index + base_vertex) transform, so they are always correct.
     let corners: [[f32; 3]; 4] = [
         [-0.5, -0.5, 0.0],
         [0.5, -0.5, 0.0],
@@ -244,11 +287,13 @@ pub fn setup_particles(
     let mut positions = Vec::with_capacity(capacity * 4);
     let mut normals = Vec::with_capacity(capacity * 4);
     let mut uvs = Vec::with_capacity(capacity * 4);
-    for _ in 0..capacity {
+    let mut particle_idx = Vec::with_capacity(capacity * 4);
+    for q in 0..capacity {
         for c in 0..4 {
             positions.push(corners[c]);
             normals.push([0.0, 1.0, 0.0]);
             uvs.push(corner_uvs[c]);
+            particle_idx.push(q as f32);
         }
     }
     let mut indices = Vec::with_capacity(capacity * 6);
@@ -260,6 +305,7 @@ pub fn setup_particles(
     mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
     mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    mesh.insert_attribute(PARTICLE_IDX, particle_idx);
     mesh.insert_indices(Indices::U32(indices));
 
     // The storage buffer the sim buffer is mirrored into every frame. Zero-initialized:
