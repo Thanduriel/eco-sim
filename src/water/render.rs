@@ -49,7 +49,8 @@ pub struct WaterSurfaceAssets {
 const WATER_SURFACE_SHADER_PATH: &str = "shaders/water_surface.wesl";
 
 /// Material uniform. Must match the `WaterSurfaceUniform` struct in `water_surface.wesl`
-/// (32 bytes, 16-byte aligned — WGSL uniform layout requires the padding quads).
+/// (96 bytes, 16-byte aligned — WGSL uniform layout requires the struct padding; a
+/// `vec3` aligns to 16, so `sky_tint` starts at offset 32+16=48).
 #[derive(Clone, Copy, Default, Debug, ShaderType)]
 pub struct WaterSurfaceUniform {
     /// Domain center (x, z): the vertex shader converts world position to texture UV
@@ -65,7 +66,24 @@ pub struct WaterSurfaceUniform {
     pub base_alpha: f32,
     /// Alpha of the deepest water (target at `depth_scale`).
     pub deep_alpha: f32,
-    _pad: f32,
+    /// Fresnel sky-tint strength (0 = off; blend toward `sky_tint` at grazing angles).
+    pub fresnel_strength: f32,
+    /// Sun-glint strength (Blinn-Phong on the shaded normal).
+    pub specular_strength: f32,
+    /// Reflection tint at grazing angles (soft steel-sky).
+    pub sky_tint: Vec3,
+    /// Specular exponent (higher = tighter glint).
+    pub specular_power: f32,
+    /// Ripple slope amplitude (normal-only perturbation; 0 = glass flat).
+    pub wave_amplitude: f32,
+    /// Ripple wavelength (m).
+    pub wave_size: f32,
+    /// Ripple phase speed (m/s).
+    pub wave_speed: f32,
+    /// Rim-foam strength (0 = off).
+    pub foam_strength: f32,
+    /// Rim-foam depth band (m): foam spans depth [0, band].
+    pub foam_band: f32,
 }
 
 #[derive(Asset, AsBindGroup, TypePath, Clone, Debug)]
@@ -122,6 +140,15 @@ pub fn setup_water_surface(
             edge_band: params.water.surface_edge_band,
             base_alpha: params.water.surface_base_alpha,
             deep_alpha: params.water.surface_deep_alpha,
+            fresnel_strength: params.water.surface_fresnel,
+            specular_strength: params.water.surface_specular,
+            specular_power: params.water.surface_spec_power,
+            sky_tint: Vec3::new(0.44, 0.58, 0.74),
+            wave_amplitude: params.water.surface_wave_amplitude,
+            wave_size: params.water.surface_wave_size,
+            wave_speed: params.water.surface_wave_speed,
+            foam_strength: params.water.surface_foam,
+            foam_band: params.water.surface_foam_band,
             ..default()
         },
         surface_texture: terrain_assets.water_surface_image.clone(),
@@ -158,6 +185,14 @@ pub fn update_water_surface_uniform(
         && material.uniform.edge_band == wp.surface_edge_band
         && material.uniform.base_alpha == wp.surface_base_alpha
         && material.uniform.deep_alpha == wp.surface_deep_alpha
+        && material.uniform.fresnel_strength == wp.surface_fresnel
+        && material.uniform.specular_strength == wp.surface_specular
+        && material.uniform.specular_power == wp.surface_spec_power
+        && material.uniform.wave_amplitude == wp.surface_wave_amplitude
+        && material.uniform.wave_size == wp.surface_wave_size
+        && material.uniform.wave_speed == wp.surface_wave_speed
+        && material.uniform.foam_strength == wp.surface_foam
+        && material.uniform.foam_band == wp.surface_foam_band
     {
         return;
     }
@@ -165,6 +200,14 @@ pub fn update_water_surface_uniform(
     material.uniform.edge_band = wp.surface_edge_band;
     material.uniform.base_alpha = wp.surface_base_alpha;
     material.uniform.deep_alpha = wp.surface_deep_alpha;
+    material.uniform.fresnel_strength = wp.surface_fresnel;
+    material.uniform.specular_strength = wp.surface_specular;
+    material.uniform.specular_power = wp.surface_spec_power;
+    material.uniform.wave_amplitude = wp.surface_wave_amplitude;
+    material.uniform.wave_size = wp.surface_wave_size;
+    material.uniform.wave_speed = wp.surface_wave_speed;
+    material.uniform.foam_strength = wp.surface_foam;
+    material.uniform.foam_band = wp.surface_foam_band;
 }
 
 // ---------------------------------------------------------------------------

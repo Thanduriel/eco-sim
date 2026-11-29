@@ -1,8 +1,12 @@
 import bevy_pbr::render::forward_io::{Vertex, VertexOutput, FragmentOutput};
 import bevy_pbr::render::mesh_functions;
 import bevy_pbr::render::view_transformations::position_world_to_clip;
+import bevy_render::view::View;
+import bevy_render::globals::Globals;
+import bevy_pbr::render::mesh_view_types as mesh_view_types;
 
-// Must match `water_surface::WaterSurfaceUniform` (32 bytes, 16-byte aligned).
+// Must match `water_surface::WaterSurfaceUniform` (96 bytes, 16-byte aligned — a vec3
+// aligns to 16, so sky_tint sits at offset 48 and the struct ends at 96).
 struct WaterSurfaceUniform {
     center: vec2<f32>,
     world_size: f32,
@@ -10,7 +14,15 @@ struct WaterSurfaceUniform {
     edge_band: f32,
     base_alpha: f32,
     deep_alpha: f32,
-    _pad: f32,
+    fresnel_strength: f32,
+    specular_strength: f32,
+    sky_tint: vec3<f32>,
+    specular_power: f32,
+    wave_amplitude: f32,
+    wave_size: f32,
+    wave_speed: f32,
+    foam_strength: f32,
+    foam_band: f32,
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(0)
@@ -21,18 +33,33 @@ var surface_texture: texture_2d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(2)
 var surface_sampler: sampler;
 
+// The mesh-view bind group (same declarations as `particles.wesl`): camera transform for
+// the view direction (fresnel), Bevy's own LIVE sun direction/color (so the glint tracks
+// the day cycle, no CPU-side plumbing) and the frame time for the ripple animation
+// (no per-frame uniform uploads).
+@group(0) @binding(0)
+var<uniform> view: View;
+@group(0) @binding(1)
+var<uniform> lights: mesh_view_types::Lights;
+@group(0) @binding(11)
+var<uniform> globals: Globals;
+
 const SURFACE_SIZE: f32 = 256.0;
 const NO_WATER_COVERAGE: f32 = 0.0;
 
 // The surface texture is `Rgba32Float`: not linearly filterable without the
-// `float32-filterable` feature, so it is re-sampled manually with `textureLoad` +
-// bilinear interpolation (same approach as `field_vis.wesl`). Each cell stores
-// `[surface, depth, coverage, 0]` (see `water::surface_to_texels`): surface = the
-// DILATED envelope height (the plane extends one cell past the waterline so the
-// terrain depth-clips the actual shoreline), coverage = 1 for water AND the extension.
-// Interpolating between texel centers makes a smooth water surface. The same 4 texels
-// also give the *gradient* of the bilinear interpolant (exact, not a finite
-// difference), which yields a smooth per-pixel normal.
+// `float32-filterable` feature, so it is re-sampled manually (same approach as
+// `field_vis.wesl`). Each cell stores `[surface, depth, coverage, 0]` (see
+// `water::surface_to_texels`): surface = the DILATED envelope height (the plane extends
+// one cell past the waterline so the terrain depth-clips the actual shoreline),
+// coverage = 1 for water AND the extension.
+//
+// BICUBIC (Catmull-Rom) resampling, not bilinear: the bilinear interpolant's GRADIENT is
+// discontinuous at every texel border (the value is C0, the slope is not), and the
+// shading normal amplified that into visible 0.25 m crease lines in the fresnel/specular
+// sheen ("visible quads in the sheen areas"). Bicubic is C1: smooth normals everywhere.
+// The interpolated height is clamped into the sampled texel range so the cubic
+// overshoot cannot ring at the waterline's sharp field step.
 struct SurfaceSample {
     height: f32,
     depth: f32,
@@ -42,31 +69,72 @@ struct SurfaceSample {
     grad_texel: vec2<f32>,
 }
 
+// Catmull-Rom cubic weights for the 4 taps at offsets -1..2 (f in [0,1)).
+fn catmull_weights(f: f32) -> vec4<f32> {
+    let f2 = f * f;
+    let f3 = f2 * f;
+    return vec4<f32>(
+        (-f3 + 2.0 * f2 - f) * 0.5,
+        (3.0 * f3 - 5.0 * f2 + 2.0) * 0.5,
+        (-3.0 * f3 + 4.0 * f2 + f) * 0.5,
+        (f3 - f2) * 0.5,
+    );
+}
+
+fn catmull_deriv(f: f32) -> vec4<f32> {
+    let f2 = f * f;
+    return vec4<f32>(
+        (-3.0 * f2 + 4.0 * f - 1.0) * 0.5,
+        (9.0 * f2 - 10.0 * f) * 0.5,
+        (-9.0 * f2 + 8.0 * f + 1.0) * 0.5,
+        (3.0 * f2 - 2.0 * f) * 0.5,
+    );
+}
+
 fn surface_value(uv: vec2<f32>) -> SurfaceSample {
     let t = uv * SURFACE_SIZE;
     let base = vec2<i32>(floor(t));
     let f = t - vec2<f32>(base);
-    let n_min = 0;
-    let n_max = 255;
-    let x0 = u32(clamp(base.x, n_min, n_max));
-    let y0 = u32(clamp(base.y, n_min, n_max));
-    let x1 = u32(clamp(base.x + 1, n_min, n_max));
-    let y1 = u32(clamp(base.y + 1, n_min, n_max));
-    let v00 = textureLoad(surface_texture, vec2<u32>(x0, y0), 0).xyz;
-    let v10 = textureLoad(surface_texture, vec2<u32>(x1, y0), 0).xyz;
-    let v01 = textureLoad(surface_texture, vec2<u32>(x0, y1), 0).xyz;
-    let v11 = textureLoad(surface_texture, vec2<u32>(x1, y1), 0).xyz;
+    let wx = catmull_weights(f.x);
+    let wy = catmull_weights(f.y);
+    let dx = catmull_deriv(f.x);
+    let dy = catmull_deriv(f.y);
 
-    let height = mix(mix(v00.x, v10.x, f.x), mix(v01.x, v11.x, f.x), f.y);
-    let depth = mix(mix(v00.y, v10.y, f.x), mix(v01.y, v11.y, f.x), f.y);
-    let coverage = mix(mix(v00.z, v10.z, f.x), mix(v01.z, v11.z, f.x), f.y);
-    // Bilinear interpolant: h(f) = ...; dh/df.x = mix(v10-v00, v11-v01, f.y),
-    // dh/df.y = mix(v01-v00, v11-v10, f.x).
-    let grad_texel = vec2<f32>(
-        mix(v10.x - v00.x, v11.x - v01.x, f.y),
-        mix(v01.x - v00.x, v11.x - v10.x, f.x),
-    );
-    return SurfaceSample(height, depth, coverage, grad_texel);
+    var height = 0.0;
+    var depth = 0.0;
+    var coverage = 0.0;
+    var gx = 0.0;
+    var gy = 0.0;
+    var hmin = 1.0e30;
+    var hmax = -1.0e30;
+    for (var ox = -1; ox <= 2; ox = ox + 1) {
+        var cx_i = base.x + ox;
+        if cx_i < 0 { cx_i = 0; }
+        if cx_i > 255 { cx_i = 255; }
+        let cx = u32(cx_i);
+        for (var oy = -1; oy <= 2; oy = oy + 1) {
+            var cy_i = base.y + oy;
+            if cy_i < 0 { cy_i = 0; }
+            if cy_i > 255 { cy_i = 255; }
+            let cy = u32(cy_i);
+            let v = textureLoad(surface_texture, vec2<u32>(cx, cy), 0).xyz;
+            let wxi = wx[u32(ox + 1)];
+            let wyi = wy[u32(oy + 1)];
+            let wgt = wxi * wyi;
+            height += v.x * wgt;
+            depth += v.y * wgt;
+            coverage += v.z * wgt;
+            gx += v.x * dx[u32(ox + 1)] * wyi;
+            gy += v.x * dy[u32(oy + 1)] * wxi;
+            hmin = min(hmin, v.x);
+            hmax = max(hmax, v.x);
+        }
+    }
+    // Clamp the cubic's overshoot and the color drivers into their legal ranges.
+    height = clamp(height, hmin, hmax);
+    depth = max(depth, 0.0);
+    coverage = clamp(coverage, 0.0, 1.0);
+    return SurfaceSample(height, depth, coverage, vec2<f32>(gx, gy));
 }
 
 @vertex
@@ -100,15 +168,33 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
     let s = surface_value(uv);
     let depth = s.depth;
     if (s.coverage <= NO_WATER_COVERAGE) {
-        // No water within the dilated envelope: hide the plane (it lies at y=0, below
-        // most terrain — the dry below-y=0 valleys stay clean).
+        // No water within the dilated envelope: hide the plane (it lies under the
+        // terrain — the dry below-y=0 valleys stay clean).
         discard;
     }
 
-    // Smooth per-pixel normal from the exact bilinear gradient — no faceted quad normals,
-    // and the geometry matches (vertex displacement on the same texel grid).
+    // Smooth per-pixel normal from the exact bilinear gradient (the geometry follows
+    // this same surface), PLUS the calm-ripple perturbation — NORMAL ONLY: the
+    // geometry stays on the sim's surface field, so there is no feedback into the
+    // physics and no shoreline motion. Depth-gated so thin films and the shore stay
+    // glass-flat (the most stable, calm look).
     let slope = s.grad_texel * (SURFACE_SIZE / surface_uniform.world_size);
-    let normal = normalize(vec3<f32>(-slope.x, 1.0, -slope.y));
+    let wave_k = 6.2831853 / max(surface_uniform.wave_size, 0.05);
+    let wave_amp = surface_uniform.wave_amplitude * smoothstep(0.10, 0.50, depth);
+    let wp = in.world_position.xz;
+    let wt = globals.time * surface_uniform.wave_speed * wave_k;
+    let d1 = normalize(vec2<f32>(1.0, 0.35));
+    let d2 = normalize(vec2<f32>(-0.55, 1.0));
+    let d3 = normalize(vec2<f32>(0.30, -1.0));
+    let ripple =
+        cos(dot(wp, d1) * wave_k + wt) * d1
+        + cos(dot(wp, d2) * wave_k * 1.7 + wt * 1.35) * d2 * 0.7
+        + cos(dot(wp, d3) * wave_k * 2.9 + wt * 1.12) * d3 * 0.5;
+    var normal = normalize(vec3<f32>(
+        -(slope.x + ripple.x * wave_amp),
+        1.0,
+        -(slope.y + ripple.y * wave_amp),
+    ));
 
     // Depth tint: bright turquoise at the shore, saturated BLUE in deep water. Both
     // the original (0.02,0.16,0.38) and the intermediate (0.06,0.30,0.60) deep colors
@@ -120,7 +206,47 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
     let t = smoothstep(0.0, max(surface_uniform.depth_scale, 0.001), depth);
     let shallow = vec3<f32>(0.42, 0.76, 0.84);
     let deep = vec3<f32>(0.10, 0.42, 0.72);
-    let base = mix(shallow, deep, t);
+    var base = mix(shallow, deep, t);
+
+    // Fresnel sky reflection: blend toward the sky tint at grazing angles (a flat pool
+    // catches the sky; a calm pan from above stays body-colored). Analytic Schlick.
+    let view_dir = normalize(view.world_from_view[3].xyz - in.world_position.xyz);
+    let fres = 0.02 + 0.98 * pow(1.0 - clamp(dot(normal, view_dir), 0.0, 1.0), 5.0);
+    base = mix(
+        base,
+        surface_uniform.sky_tint,
+        clamp(fres * surface_uniform.fresnel_strength, 0.0, 1.0)
+    );
+
+    // Sun glint: Blinn-Phong on the (rippled) normal; the sun direction/color come from
+    // Bevy's own light uniform, so the glint tracks the day cycle exactly. CRITICAL:
+    // `DirectionalLight.color` is PREMULTIPLIED BY ILLUMINANCE (sunlight ~100,000 lux),
+    // so adding it directly saturated the entire specular lobe to white ("the sheen got
+    // much stronger and wider"). Clamp to the displayable tint first and use it only as
+    // a hue/warmth guide.
+    let sun = normalize(lights.directional_lights[0].direction_to_light);
+    let half_vec = normalize(sun + view_dir);
+    let spec = pow(
+        clamp(dot(normal, half_vec), 0.0, 1.0),
+        max(surface_uniform.specular_power, 1.0)
+    ) * surface_uniform.specular_strength;
+    let sun_tint = min(lights.directional_lights[0].color.rgb, vec3<f32>(1.0));
+    base += sun_tint * spec;
+
+    // Rim foam: a soft white band inside the waterline (depth [0, foam_band]), gated by
+    // coverage. The rim must be the MOST opaque, pure-white part of the shoreline — the
+    // old color mix peaked at ~55% white ON the presence fade (alpha -> 0), so the band
+    // rendered as a pale TRANSLUCENT sheet next to brighter shallow water ("more
+    // transparent and less white than the surrounding surface"). Now the mix saturates
+    // to full white at the foam peak and the alpha rises to match.
+    let foam = (1.0 - smoothstep(0.0, max(surface_uniform.foam_band, 0.001), depth))
+        * s.coverage;
+    let foam_amount = foam * surface_uniform.foam_strength;
+    base = mix(
+        base,
+        vec3<f32>(0.97, 0.99, 1.0),
+        smoothstep(0.25, 0.85, foam_amount)
+    );
 
     // Coverage-based alpha: the pool interior renders at its full mix(base, deep) alpha
     // (the 1-2 layer film keeps `base_alpha` — readable, not the old depth-proportional
@@ -131,8 +257,11 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
     // stable by construction.
     let edge = max(surface_uniform.edge_band, 0.001);
     let presence = smoothstep(0.0, edge, depth);
-    let alpha = s.coverage * presence
+    var alpha = s.coverage * presence
         * mix(surface_uniform.base_alpha, surface_uniform.deep_alpha, t);
+    // The foam rim raises the alpha toward solid (it must not read as a translucent
+    // pale band over the pool).
+    alpha = max(alpha, foam_amount * 0.8);
 
     var out: FragmentOutput;
     out.color = vec4<f32>(base, alpha);

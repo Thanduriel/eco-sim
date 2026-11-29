@@ -152,6 +152,25 @@ pub struct WaterParameters {
     /// Phase 3 rendering: per-tick temporal blend of the surface stream (0 = none; 0.5 =
     /// the atomic-max cell jumps average out over ~2-3 ticks, killing the shimmer).
     pub surface_smooth: f32,
+    /// Phase 3 effects: fresnel sky-tint strength (0 = off; blend toward the sky
+    /// reflection tint at grazing angles — "calm realistic", 0.22 default: strong
+    /// enough to read as a sheen, not a white wash).
+    pub surface_fresnel: f32,
+    /// Phase 3 effects: sun-glint strength (Blinn-Phong specular on the shaded normal).
+    pub surface_specular: f32,
+    /// Phase 3 effects: specular exponent (higher = tighter, brighter glint).
+    pub surface_spec_power: f32,
+    /// Phase 3 effects: ripple slope amplitude (normal-only perturbation — the geometry
+    /// stays on the sim surface; thin films stay flat via the depth gate).
+    pub surface_wave_amplitude: f32,
+    /// Phase 3 effects: ripple wavelength (m).
+    pub surface_wave_size: f32,
+    /// Phase 3 effects: ripple phase speed (m/s; slow drift for calm water).
+    pub surface_wave_speed: f32,
+    /// Phase 3 effects: rim-foam strength (0 = off).
+    pub surface_foam: f32,
+    /// Phase 3 effects: rim-foam depth band (m; foam spans depth [0, band]).
+    pub surface_foam_band: f32,
     /// Phase 4: render the SPH particles themselves (billboard sprites; debugging + spray).
     pub particle_vis: bool,
     /// World diameter of the particle sprites (m; spacing is 0.25, so 0.3 slightly overlaps).
@@ -187,9 +206,17 @@ impl Default for WaterParameters {
             spawn_radius: 0.2,
             surface_depth_scale: 4.0,
             surface_edge_band: 0.1,
-            surface_base_alpha: 0.6,
+            surface_base_alpha: 0.30,
             surface_deep_alpha: 0.85,
             surface_smooth: 0.5,
+            surface_fresnel: 0.22,
+            surface_specular: 0.6,
+            surface_spec_power: 96.0,
+            surface_wave_amplitude: 0.05,
+            surface_wave_size: 3.0,
+            surface_wave_speed: 1.2,
+            surface_foam: 0.75,
+            surface_foam_band: 0.6,
             particle_vis: true,
             // Sprite diameter in units of the rest spacing: 1.2x at 0.25/0.3, kept at
             // the same ratio for the 0.20 m default (F4-tunable).
