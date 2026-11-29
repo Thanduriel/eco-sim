@@ -246,6 +246,16 @@ pub struct WaterParticles {
     /// `[tx, ty, tz, surf_height]` (inward pull vector for unit tension; height in m),
     /// written by `surface_curvature` from `surface_max` once per tick (see `run_water`).
     pub surface_tension: Handle,
+    /// Phase 3 RENDER stream: per-cell max particle height encoded as
+    /// `u32((y - SURFACE_MIN_Y) * 1000)` (offset encoding so pools below y=0 stay in
+    /// the stream — the physics `surface_max` clamps y >= 0, which erased every
+    /// below-sea-level pool from the render: the "settled pools disappear" bug).
+    /// Empty cells clear to 0.
+    pub surface_max_full: Handle,
+    /// 3x3 maximum of `surface_max_full` (the upper envelope, one cell wider than the
+    /// water): the plane extends past the waterline and the TERRAIN depth-clips the
+    /// shoreline instead of the data edge (no more vertex-snap quads at the rim).
+    pub surface_dil: Handle,
     /// Debug splat: per-cell particle count (`u32`, atomics) ...
     pub splat_counts: Handle,
     /// ... converted into an `Rgba32Float` texel stream for the field overlay
@@ -1897,12 +1907,22 @@ pub(super) fn counts_to_texels<I: Int + LaunchArg, F: Float + LaunchArg>(
 /// Phase 3 surface kernels: per-cell maximum particle height on a 2D cell grid.
 ///
 /// Height is encoded as `u32(f32::min(y, ...) * 1000)` (mm resolution) so the atomic
-/// max can use integer atomics (float atomics are rejected by naga/wgpu-30).
+/// max can use integer atomics (float atomics are rejected by naga/wgpu-30). The
+/// PHYSICS stream (`surface_max`, y clamped >= 0) feeds the curvature/tension force and
+/// keeps its original absolute encoding; the RENDER stream (`surface_max_full`) uses an
+/// offset encoding (`(y - SURFACE_MIN_Y) * 1000`) so pools below y=0 remain visible.
+pub(super) const SURFACE_MIN_Y: f32 = -8.0;
+
 #[cube(launch_unchecked)]
-pub(super) fn surface_clear<I: Int + LaunchArg>(maxes: &mut [I], n: usize) {
+pub(super) fn surface_clear<I: Int + LaunchArg>(
+    maxes: &mut [I],
+    maxes_full: &mut [I],
+    n: usize,
+) {
     let i = ABSOLUTE_POS_X as usize;
     if i < n {
         maxes[i] = I::new(0);
+        maxes_full[i] = I::new(0);
     }
 }
 
@@ -1910,6 +1930,7 @@ pub(super) fn surface_clear<I: Int + LaunchArg>(maxes: &mut [I], n: usize) {
 pub(super) fn particle_to_surface<F: Float + LaunchArg, I: Int + LaunchArg>(
     pos: &[F],
     maxes: &[Atomic<I>],
+    maxes_full: &[Atomic<I>],
     domain_size: F,
     cells: usize,
     num: usize,
@@ -1922,7 +1943,11 @@ pub(super) fn particle_to_surface<F: Float + LaunchArg, I: Int + LaunchArg>(
     // below-sea-level particle (terrain valleys go to -2 m) would cast f32 -> u32
     // negative and WRAP (4.29e9 mm) — the same spike. The ceiling = the sim's own Y-cap
     // (`max_particle_height + 2h`), so the stream's domain matches the grid's.
+    // The render stream's floor is `surf_min` (SURFACE_MIN_Y) instead of 0, so below-
+    // zero pools keep their height (the y >= 0 clamp erased them: the "settled pools
+    // disappear" bug).
     max_height: F,
+    surf_min: F,
 ) {
     let i = ABSOLUTE_POS_X as usize;
     if i >= num {
@@ -1940,13 +1965,76 @@ pub(super) fn particle_to_surface<F: Float + LaunchArg, I: Int + LaunchArg>(
         F::cast_from((cells - 1) as f32),
     );
     let cell = usize::cast_from(x) + usize::cast_from(z) * cells;
-    let y = pos[p + 1].max(F::new(0.0_f32)).min(max_height);
-    let enc = I::cast_from(y * F::new(1000.0_f32));
+    let y_phys = pos[p + 1].max(F::new(0.0_f32)).min(max_height);
+    let enc = I::cast_from(y_phys * F::new(1000.0_f32));
     maxes[cell].fetch_max(enc);
+    let y_full = pos[p + 1].max(surf_min).min(max_height);
+    let enc_full = I::cast_from((y_full - surf_min) * F::new(1000.0_f32));
+    maxes_full[cell].fetch_max(enc_full);
 }
 
-/// Decode the max heights and write `[surface, depth, 0, 0]` texels (depth vs the
-/// bilinear terrain height at each cell center).
+/// 3x3 maximum (upper envelope) of the render stream: every cell that touches the
+/// water's footprint gets the neighborhood's highest height, so the surface plane
+/// extends one cell PAST the waterline at the pool edge's level. The terrain then
+/// depth-clips the plane, defining the visible shoreline by geometry (a crisp, stable
+/// waterline) instead of the data edge (whose per-cell flips made the rim "snap").
+/// The physics/curvature stream deliberately stays undilated (morphology would change
+/// the tension force's surface).
+#[cube(launch_unchecked)]
+pub(super) fn surface_dilate<I: Int + LaunchArg>(src: &[I], out: &mut [I], cells: usize) {
+    let i = ABSOLUTE_POS_X as usize;
+    if i >= cells * cells {
+        terminate!();
+    }
+    let cx = i % cells;
+    let cz = i / cells;
+    let xm = if cx > 0 { cx - 1 } else { 0usize };
+    let xp = if cx + 1 < cells { cx + 1 } else { cells - 1 };
+    let zm = if cz > 0 { cz - 1 } else { 0usize };
+    let zp = if cz + 1 < cells { cz + 1 } else { cells - 1 };
+    // usize comparisons (already proven in-kernel; generic-I min/max is not).
+    let mut m = usize::cast_from(src[cx + cz * cells]);
+    let v0 = usize::cast_from(src[xm + cz * cells]);
+    if v0 > m {
+        m = v0;
+    }
+    let v1 = usize::cast_from(src[xp + cz * cells]);
+    if v1 > m {
+        m = v1;
+    }
+    let v2 = usize::cast_from(src[cx + zm * cells]);
+    if v2 > m {
+        m = v2;
+    }
+    let v3 = usize::cast_from(src[cx + zp * cells]);
+    if v3 > m {
+        m = v3;
+    }
+    let v4 = usize::cast_from(src[xm + zm * cells]);
+    if v4 > m {
+        m = v4;
+    }
+    let v5 = usize::cast_from(src[xp + zm * cells]);
+    if v5 > m {
+        m = v5;
+    }
+    let v6 = usize::cast_from(src[xm + zp * cells]);
+    if v6 > m {
+        m = v6;
+    }
+    let v7 = usize::cast_from(src[xp + zp * cells]);
+    if v7 > m {
+        m = v7;
+    }
+    out[i] = I::cast_from(m);
+}
+
+/// Decode the dilated envelope and write `[surface, depth, coverage, 0]` texels
+/// (depth vs the bilinear terrain height at each cell center; coverage = 1 where the
+/// envelope covers the cell — water or the one-cell extension). Each cell TEMPORALLY
+/// BLENDS against its own previous texel (`blend`, F4 `surface_smooth`): the per-cell
+/// atomic-max jumps (the "flicker") average out over a few ticks instead of showing
+/// frame-to-frame.
 #[cube(launch_unchecked)]
 pub(super) fn surface_to_texels<F: Float + LaunchArg, I: Int + LaunchArg>(
     maxes: &[I],
@@ -1956,6 +2044,8 @@ pub(super) fn surface_to_texels<F: Float + LaunchArg, I: Int + LaunchArg>(
     cells: usize,
     tx: usize,
     ty: usize,
+    surf_min: F,
+    blend: F,
 ) {
     let i = ABSOLUTE_POS_X as usize;
     if i >= cells * cells {
@@ -1964,7 +2054,6 @@ pub(super) fn surface_to_texels<F: Float + LaunchArg, I: Int + LaunchArg>(
     let p = i * 4;
     let cx = i % cells;
     let cz = i / cells;
-    let surf = F::cast_from(maxes[i]) / F::new(1000.0_f32);
     let cell_uv = (F::cast_from(cx as f32) + F::new(0.5_f32)) / F::cast_from(cells as f32);
     let wx = cell_uv * domain_size;
     let wz = (F::cast_from(cz as f32) + F::new(0.5_f32)) / F::cast_from(cells as f32) * domain_size;
@@ -1995,18 +2084,31 @@ pub(super) fn surface_to_texels<F: Float + LaunchArg, I: Int + LaunchArg>(
         + b01 * (F::new(1.0_f32) - frac_x) * frac_z
         + b11 * frac_x * frac_z;
 
-    // Empty cells (no particle contributed: surf == 0) have NO water: depth must be 0,
-    // not `-terrain` (which would paint a fake sheet over below-zero terrain valleys).
-    // Depth is only meaningful where a particle actually touched the cell.
-    let is_water = if surf > F::new(0.0_f32) {
-        F::new(1.0_f32)
+    let enc = usize::cast_from(maxes[i]);
+    let covered = if enc > 0 { F::new(1.0_f32) } else { F::new(0.0_f32) };
+    let surf = if enc > 0 {
+        F::cast_from(maxes[i]) * F::new(0.001_f32) + surf_min
     } else {
-        F::new(0.0_f32)
+        // Uncovered cells do NOT collapse to y=0: the mesh's transition quads from the
+        // dilated ring (pool level) to this cell would otherwise stand as a near-
+        // vertical water-colored sheet above falling coasts (the "orthogonal plane at
+        // the coast"). Instead the vertex hugs the terrain just below it, so the
+        // transition runs UNDER the shore (a chord between the ring level and b - heel
+        // stays ~heel/2 below the terrain line) and the terrain clips it; the fragment
+        // discards these cells anyway (coverage == 0, the dry valley case).
+        b - F::new(0.1_f32)
     };
-    let depth = (surf - b).max(F::new(0.0_f32)) * is_water;
-    texels[p] = surf;
-    texels[p + 1] = depth;
-    texels[p + 2] = F::new(0.0_f32);
+
+    // Depth only where the envelope covers the cell (and >= 0: an extension cell whose
+    // terrain is higher than the pool's level is the CLIPPED resting part of the plane,
+    // depth 0).
+    let depth = (surf - b).max(F::new(0.0_f32)) * covered;
+
+    // Temporal blend against this cell's previous texel (per-cell read+write: safe).
+    let tau = F::new(1.0_f32) - blend;
+    texels[p] = texels[p] * tau + surf * blend;
+    texels[p + 1] = texels[p + 1] * tau + depth * blend;
+    texels[p + 2] = texels[p + 2] * tau + covered * blend;
     texels[p + 3] = F::new(0.0_f32);
 }
 
@@ -2656,6 +2758,9 @@ pub fn setup_water(
     let surface_max = client.empty(splat_cells * splat_cells * core::mem::size_of::<u32>());
     let surface =
         client.empty(splat_cells * splat_cells * 4 * core::mem::size_of::<f32>());
+    // Render stream + dilated envelope (below-zero capable; see `surface_max_full`).
+    let surface_max_full = client.empty(splat_cells * splat_cells * core::mem::size_of::<u32>());
+    let surface_dil = client.empty(splat_cells * splat_cells * core::mem::size_of::<u32>());
     // Curvature stream, primed once (surface_clear -> surface_curvature below) so the
     // first force pass reads a well-defined "no surface" vector (kappa = 0 everywhere)
     // instead of undefined memory.
@@ -2675,6 +2780,7 @@ pub fn setup_water(
                 ),
                 CubeDim::new_1d(dim),
                 BufferArg::from_raw_parts(surface_max.clone(), splat_cells * splat_cells),
+                BufferArg::from_raw_parts(surface_max_full.clone(), splat_cells * splat_cells),
                 splat_cells * splat_cells,
             );
             surface_curvature::launch_unchecked::<f32, u32>(
@@ -2724,6 +2830,8 @@ pub fn setup_water(
         surface_max,
         surface,
         surface_tension,
+        surface_max_full,
+        surface_dil,
         cells: splat_cells,
         current_is_b: false,
         grid_primed: AtomicBool::new(false),
@@ -2930,16 +3038,20 @@ pub fn run_water(
     field_vis_gpu.particles.count = p.num as u32;
 
 
-    // Phase 3 surface: clear the per-cell max, scatter particle heights (integer atomic
-    // max; the `cubecl::Atomic` only supports integer ops), decode to texels with the
-    // depth vs the terrain, and publish for the renderer (copied every frame by
-    // `gpu::copy_field_vis_to_texture`, independent of the F1/F3/F5 field selection).
+    // Phase 3 surface: clear the per-cell maxes (physics stream + below-zero-capable
+    // render stream), scatter particle heights (integer atomic max; the cubecl::Atomic
+    // only supports integer ops), dilate the render stream one cell (the terrain clips
+    // the plane's shoreline — see `surface_dilate`), decode to texels with the depth vs
+    // the terrain and a per-tick temporal blend, and publish for the renderer (copied
+    // every frame by `gpu::copy_field_vis_to_texture`, independent of the F1/F3/F5
+    // field selection).
     unsafe {
         surface_clear::launch_unchecked::<u32>(
             client,
             CubeCount::Static(cells_sq.div_ceil(dim as usize) as u32, 1, 1),
             CubeDim::new_1d(dim),
             BufferArg::from_raw_parts(p.surface_max.clone(), cells_sq),
+            BufferArg::from_raw_parts(p.surface_max_full.clone(), cells_sq),
             cells_sq,
         );
         particle_to_surface::launch_unchecked::<f32, u32>(
@@ -2948,10 +3060,20 @@ pub fn run_water(
             CubeDim::new_1d(dim),
             BufferArg::from_raw_parts(cur_pos.clone(), p.num * 4),
             BufferArg::from_raw_parts(p.surface_max.clone(), p.cells * p.cells),
+            BufferArg::from_raw_parts(p.surface_max_full.clone(), p.cells * p.cells),
             crate::domain::SIZE_F32.x,
             p.cells,
             p.num,
             wp.max_particle_height + 2.0 * (wp.particle_spacing * wp.smoothing_ratio),
+            SURFACE_MIN_Y,
+        );
+        surface_dilate::launch_unchecked::<u32>(
+            client,
+            CubeCount::Static(cells_sq.div_ceil(dim as usize) as u32, 1, 1),
+            CubeDim::new_1d(dim),
+            BufferArg::from_raw_parts(p.surface_max_full.clone(), p.cells * p.cells),
+            BufferArg::from_raw_parts(p.surface_dil.clone(), p.cells * p.cells),
+            p.cells,
         );
         // Curvature tension stream: kappa + inward normal per surface cell (the air
         // interface; consumed by the NEXT tick's force passes — a one-tick lag is
@@ -2969,13 +3091,15 @@ pub fn run_water(
             client,
             CubeCount::Static((p.cells * p.cells).div_ceil(dim as usize) as u32, 1, 1),
             CubeDim::new_1d(dim),
-            BufferArg::from_raw_parts(p.surface_max.clone(), p.cells * p.cells),
+            BufferArg::from_raw_parts(p.surface_dil.clone(), p.cells * p.cells),
             BufferArg::from_raw_parts(p.terrain.clone(), p.terrain_x * p.terrain_y),
             BufferArg::from_raw_parts(p.surface.clone(), p.cells * p.cells * 4),
             crate::domain::SIZE_F32.x,
             p.cells,
             p.terrain_x,
             p.terrain_y,
+            SURFACE_MIN_Y,
+            wp.surface_smooth,
         );
     }
     let (surface_buf, surface_off) = gpu_buffer_of(client, &p.surface);

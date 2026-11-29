@@ -12,8 +12,10 @@
 //! copies GPU-side into [`terrain::TerrainAssets::water_surface_image`] every frame
 //! (`gpu::copy_field_vis_to_texture`). This module renders it as a displaced, translucent
 //! plane: the vertex shader looks up the surface height at each world position (manual
-//! bilinear — `Rgba32Float` is not linearly filterable) and lifts the vertex; the fragment
-//! shader colors the water by depth (shoreline transparency, deep-water tint).
+//! bilinear — `Rgba32Float` is not linearly filterable) and lifts the vertex (one
+//! vertex per texel, so the mesh follows the texture exactly); the fragment shader
+//! re-samples per-pixel, deriving a smooth analytic normal from the bilinear gradient,
+//! and colors the water by depth (presence-based shoreline fade, deep-water tint).
 //!
 //! No CPU round-trips: the sim runs on the same wgpu device, the copy is GPU-only and the
 //! material samples the resulting texture directly.
@@ -57,11 +59,13 @@ pub struct WaterSurfaceUniform {
     pub world_size: f32,
     /// Water depth (m) at which the surface color saturates to "deep".
     pub depth_scale: f32,
-    /// Water depth (m) at which the surface alpha saturates (shoreline transparency).
-    pub alpha_scale: f32,
-    _pad0: f32,
-    _pad1: f32,
-    _pad2: f32,
+    /// Water depth (m) over which the surface alpha fades in at the shoreline.
+    pub edge_band: f32,
+    /// Alpha of a thin water film (minimum pool alpha).
+    pub base_alpha: f32,
+    /// Alpha of the deepest water (target at `depth_scale`).
+    pub deep_alpha: f32,
+    _pad: f32,
 }
 
 #[derive(Asset, AsBindGroup, TypePath, Clone, Debug)]
@@ -99,12 +103,15 @@ pub fn setup_water_surface(
     mut materials: ResMut<Assets<WaterSurfaceMaterial>>,
     params: Res<parameters::GeneralParameters>,
 ) {
-    // 128x128 vertices (0.5 m cells): the shader lifts each vertex to the surface height;
-    // the 256x256 sim texture is sampled with manual bilinear between vertex lookups.
+    // 257x257 vertices (0.25 m cells, one quad per 0.25 m sim texel): the shader lifts
+    // each vertex to the surface height, so the rendered surface follows the texture
+    // exactly — the old 128x128 grid (0.5 m quads, 2x coarser than the data) left
+    // piecewise-planar "drapes" at the shorelines where an empty-cell vertex dived to
+    // y=0 over half a meter (the visible quad borders).
     let mesh: Mesh = Plane3d::default()
         .mesh()
         .size(domain::SIZE_F32.x, domain::SIZE_F32.y)
-        .subdivisions(127)
+        .subdivisions(255)
         .into();
 
     let material = materials.add(WaterSurfaceMaterial {
@@ -112,7 +119,9 @@ pub fn setup_water_surface(
             center: Vec2::new(domain::CENTER.x, domain::CENTER.y),
             world_size: domain::SIZE_F32.x,
             depth_scale: params.water.surface_depth_scale,
-            alpha_scale: params.water.surface_alpha_scale,
+            edge_band: params.water.surface_edge_band,
+            base_alpha: params.water.surface_base_alpha,
+            deep_alpha: params.water.surface_deep_alpha,
             ..default()
         },
         surface_texture: terrain_assets.water_surface_image.clone(),
@@ -146,12 +155,16 @@ pub fn update_water_surface_uniform(
     };
     let wp = &params.water;
     if material.uniform.depth_scale == wp.surface_depth_scale
-        && material.uniform.alpha_scale == wp.surface_alpha_scale
+        && material.uniform.edge_band == wp.surface_edge_band
+        && material.uniform.base_alpha == wp.surface_base_alpha
+        && material.uniform.deep_alpha == wp.surface_deep_alpha
     {
         return;
     }
     material.uniform.depth_scale = wp.surface_depth_scale;
-    material.uniform.alpha_scale = wp.surface_alpha_scale;
+    material.uniform.edge_band = wp.surface_edge_band;
+    material.uniform.base_alpha = wp.surface_base_alpha;
+    material.uniform.deep_alpha = wp.surface_deep_alpha;
 }
 
 // ---------------------------------------------------------------------------

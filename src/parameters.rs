@@ -141,9 +141,17 @@ pub struct WaterParameters {
     pub spawn_radius: f32,
     /// Phase 3 rendering: water depth (m) at which the surface color saturates to "deep".
     pub surface_depth_scale: f32,
-    /// Phase 3 rendering: water depth (m) at which the surface alpha saturates (shoreline
-    /// transparency).
-    pub surface_alpha_scale: f32,
+    /// Phase 3 rendering: water depth (m) over which the surface alpha fades in at the
+    /// shoreline (0 = hard edge; keep small, the ramp keeps the boundary soft).
+    pub surface_edge_band: f32,
+    /// Phase 3 rendering: alpha of a thin (1-2 layer) water film — the minimum a settled
+    /// pool renders at, so shallow pools stay visible instead of fading out.
+    pub surface_base_alpha: f32,
+    /// Phase 3 rendering: alpha of the deepest water (saturated at `surface_depth_scale`).
+    pub surface_deep_alpha: f32,
+    /// Phase 3 rendering: per-tick temporal blend of the surface stream (0 = none; 0.5 =
+    /// the atomic-max cell jumps average out over ~2-3 ticks, killing the shimmer).
+    pub surface_smooth: f32,
     /// Phase 4: render the SPH particles themselves (billboard sprites; debugging + spray).
     pub particle_vis: bool,
     /// World diameter of the particle sprites (m; spacing is 0.25, so 0.3 slightly overlaps).
@@ -178,7 +186,10 @@ impl Default for WaterParameters {
             spawn_height_offset: 1.0,
             spawn_radius: 0.2,
             surface_depth_scale: 4.0,
-            surface_alpha_scale: 1.0,
+            surface_edge_band: 0.1,
+            surface_base_alpha: 0.6,
+            surface_deep_alpha: 0.85,
+            surface_smooth: 0.5,
             particle_vis: true,
             // Sprite diameter in units of the rest spacing: 1.2x at 0.25/0.3, kept at
             // the same ratio for the 0.20 m default (F4-tunable).

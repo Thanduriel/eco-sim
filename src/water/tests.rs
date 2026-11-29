@@ -307,6 +307,8 @@
                 surface_max: self.grid_scan.clone(),
                 surface: self.grid_scan.clone(),
                 surface_tension: self.grid_scan.clone(),
+                surface_max_full: self.grid_scan.clone(),
+                surface_dil: self.grid_scan.clone(),
                 cells: 1,
                 current_is_b: self.use_b,
                 grid_primed: AtomicBool::new(false),
@@ -1150,6 +1152,8 @@
             surface_max: pos_h.clone(),
             surface: pos_h.clone(),
             surface_tension: pos_h.clone(),
+            surface_max_full: pos_h.clone(),
+            surface_dil: pos_h.clone(),
             cells: 1,
             current_is_b: false,
             grid_primed: AtomicBool::new(false),
@@ -1272,6 +1276,8 @@
             surface_max: alloc_u(1),
             surface: alloc(1),
             surface_tension: alloc(1),
+            surface_max_full: alloc(1),
+            surface_dil: alloc(1),
             cells: 1,
             current_is_b: false,
             grid_primed: AtomicBool::new(false),
@@ -1436,6 +1442,8 @@
             surface_max: alloc_u(1),
             surface: alloc(1),
             surface_tension: alloc(1),
+            surface_max_full: alloc(1),
+            surface_dil: alloc(1),
             cells: 1,
             current_is_b: false,
             grid_primed: AtomicBool::new(false),
@@ -1632,6 +1640,8 @@
                 surface_max: alloc_u(256 * 256),
                 surface: alloc(256 * 256 * 4),
                 surface_tension: alloc(256 * 256 * 4),
+                surface_max_full: alloc(256 * 256 * 4),
+                surface_dil: alloc(256 * 256 * 4),
                 cells: 256,
                 current_is_b: false,
                 grid_primed: AtomicBool::new(false),
@@ -1664,6 +1674,7 @@
                             CubeCount::Static(cells_sq.div_ceil(LAUNCH_DIM as usize) as u32, 1, 1),
                             CubeDim::new_1d(LAUNCH_DIM),
                             BufferArg::from_raw_parts(p.surface_max.clone(), cells_sq),
+                            BufferArg::from_raw_parts(p.surface_max_full.clone(), cells_sq),
                             cells_sq,
                         );
                         particle_to_surface::launch_unchecked::<f32, u32>(
@@ -1672,10 +1683,12 @@
                             CubeDim::new_1d(LAUNCH_DIM),
                             BufferArg::from_raw_parts(pb.clone(), p.num * 4),
                             BufferArg::from_raw_parts(p.surface_max.clone(), cells_sq),
+                            BufferArg::from_raw_parts(p.surface_max_full.clone(), cells_sq),
                             crate::domain::SIZE_F32.x,
                             256,
                             p.num,
                             8.0 + 2.0 * (0.2 * 1.3),
+                            SURFACE_MIN_Y,
                         );
                         surface_curvature::launch_unchecked::<f32, u32>(
                             &client,
@@ -1924,6 +1937,8 @@
                 surface_max: alloc_u(256 * 256),
                 surface: alloc(256 * 256 * 4),
                 surface_tension: alloc(256 * 256 * 4),
+                surface_max_full: alloc(256 * 256 * 4),
+                surface_dil: alloc(256 * 256 * 4),
                 cells: 256,
                 current_is_b: false,
                 grid_primed: AtomicBool::new(false),
@@ -1956,6 +1971,7 @@
                         CubeCount::Static(cells_sq.div_ceil(LAUNCH_DIM as usize) as u32, 1, 1),
                         CubeDim::new_1d(LAUNCH_DIM),
                         BufferArg::from_raw_parts(p.surface_max.clone(), cells_sq),
+                        BufferArg::from_raw_parts(p.surface_max_full.clone(), cells_sq),
                         cells_sq,
                     );
                     particle_to_surface::launch_unchecked::<f32, u32>(
@@ -1964,10 +1980,12 @@
                         CubeDim::new_1d(LAUNCH_DIM),
                         BufferArg::from_raw_parts(pb.clone(), p.num * 4),
                         BufferArg::from_raw_parts(p.surface_max.clone(), cells_sq),
+                        BufferArg::from_raw_parts(p.surface_max_full.clone(), cells_sq),
                         crate::domain::SIZE_F32.x,
                         256,
                         p.num,
                         8.0 + 2.0 * (0.2 * 1.3),
+                        SURFACE_MIN_Y,
                     );
                     surface_curvature::launch_unchecked::<f32, u32>(
                         &client,
@@ -2089,6 +2107,8 @@
             splat_counts: ch.clone(), splat: ch.clone(),
             surface_max: ch.clone(), surface: ch.clone(),
             surface_tension: ch.clone(),
+            surface_max_full: ch.clone(),
+            surface_dil: ch.clone(),
             cells: 1, current_is_b: false,
             grid_primed: AtomicBool::new(false), eval_current: false,
         };
@@ -2227,6 +2247,8 @@
                 surface_max: alloc_u(1),
                 surface: alloc(1),
                 surface_tension: alloc(1),
+                surface_max_full: alloc(1),
+                surface_dil: alloc(1),
                 cells: 1,
                 current_is_b: false,
                 grid_primed: AtomicBool::new(false),
@@ -2411,6 +2433,8 @@
             let splat_counts_h = buf_u(cells_sq);
             let splat_h = buf_f(cells_sq * 4);
             let surf_max_h = buf_u(cells_sq);
+            let surf_max_full_h = buf_u(cells_sq);
+            let surf_dil_h = buf_u(cells_sq);
             let surf_h = buf_f(cells_sq * 4);
             client.write(&pos_h, bytes(&posv));
             client.write(&vel_h, bytes(&vec![0.0; num * 4]));
@@ -2448,6 +2472,8 @@
                 surface_max: surf_max_h.clone(),
                 surface: surf_h.clone(),
                 surface_tension: client.empty(cells_sq * 4 * core::mem::size_of::<f32>()),
+                surface_max_full: surf_max_full_h.clone(),
+                surface_dil: surf_dil_h.clone(),
                 cells: splat_cells,
                 current_is_b: false,
                 grid_primed: AtomicBool::new(false),
@@ -2556,14 +2582,17 @@
                 );
                 surface_clear::launch_unchecked::<u32>(
                     &client, CubeCount::Static(wgs(cells_sq), 1, 1), CubeDim::new_1d(dim),
-                    BufferArg::from_raw_parts(surf_max_h.clone(), cells_sq), cells_sq,
+                    BufferArg::from_raw_parts(surf_max_h.clone(), cells_sq),
+                    BufferArg::from_raw_parts(surf_max_full_h.clone(), cells_sq), cells_sq,
                 );
                 particle_to_surface::launch_unchecked::<f32, u32>(
                     &client, CubeCount::Static(wgs(num), 1, 1), CubeDim::new_1d(dim),
                     BufferArg::from_raw_parts(pos_h.clone(), num * 4),
                     BufferArg::from_raw_parts(surf_max_h.clone(), cells_sq),
+                    BufferArg::from_raw_parts(surf_max_full_h.clone(), cells_sq),
                     crate::domain::SIZE_F32.x, splat_cells, num,
                     8.0 + 2.0 * (0.2 * 1.3),
+                    SURFACE_MIN_Y,
                 );
             }
             bevy::tasks::block_on(client.sync()).unwrap();
@@ -2706,21 +2735,25 @@
                 );
                 surface_clear::launch_unchecked::<u32>(
                     c, CubeCount::Static(wgs(cells_sq), 1, 1), CubeDim::new_1d(dim),
-                    BufferArg::from_raw_parts(surf_max_h.clone(), cells_sq), cells_sq,
+                    BufferArg::from_raw_parts(surf_max_h.clone(), cells_sq),
+                    BufferArg::from_raw_parts(surf_max_full_h.clone(), cells_sq), cells_sq,
                 );
                 particle_to_surface::launch_unchecked::<f32, u32>(
                     c, CubeCount::Static(wgs(num), 1, 1), CubeDim::new_1d(dim),
                     BufferArg::from_raw_parts(pos_h.clone(), num * 4),
                     BufferArg::from_raw_parts(surf_max_h.clone(), cells_sq),
+                    BufferArg::from_raw_parts(surf_max_full_h.clone(), cells_sq),
                     crate::domain::SIZE_F32.x, splat_cells, num,
                     8.0 + 2.0 * (0.2 * 1.3),
+                    SURFACE_MIN_Y,
                 );
                 surface_to_texels::launch_unchecked::<f32, u32>(
                     c, CubeCount::Static(wgs(cells_sq), 1, 1), CubeDim::new_1d(dim),
-                    BufferArg::from_raw_parts(surf_max_h.clone(), cells_sq),
+                    BufferArg::from_raw_parts(surf_dil_h.clone(), cells_sq),
                     BufferArg::from_raw_parts(terr_h.clone(), tx * ty),
                     BufferArg::from_raw_parts(surf_h.clone(), cells_sq * 4),
                     crate::domain::SIZE_F32.x, splat_cells, tx, ty,
+                    SURFACE_MIN_Y, wp.surface_smooth,
                 );
             });
             // Real back-to-back tick: `wp.substeps` substeps under the production
@@ -2747,14 +2780,17 @@
                     );
                     surface_clear::launch_unchecked::<u32>(
                         c, CubeCount::Static(wgs(cells_sq), 1, 1), CubeDim::new_1d(dim),
-                        BufferArg::from_raw_parts(surf_max_h.clone(), cells_sq), cells_sq,
+                        BufferArg::from_raw_parts(surf_max_h.clone(), cells_sq),
+                        BufferArg::from_raw_parts(surf_max_full_h.clone(), cells_sq), cells_sq,
                     );
                     particle_to_surface::launch_unchecked::<f32, u32>(
                         c, CubeCount::Static(wgs(num), 1, 1), CubeDim::new_1d(dim),
                         BufferArg::from_raw_parts(cur.clone(), num * 4),
                         BufferArg::from_raw_parts(surf_max_h.clone(), cells_sq),
+                        BufferArg::from_raw_parts(surf_max_full_h.clone(), cells_sq),
                         crate::domain::SIZE_F32.x, splat_cells, num,
                         8.0 + 2.0 * (0.2 * 1.3),
+                        SURFACE_MIN_Y,
                     );
                     surface_curvature::launch_unchecked::<f32, u32>(
                         c, CubeCount::Static(wgs(cells_sq), 1, 1), CubeDim::new_1d(dim),
@@ -2883,6 +2919,8 @@
                 surface_max: alloc_u(1),
                 surface: alloc(1),
                 surface_tension: alloc(1),
+                surface_max_full: alloc(1),
+                surface_dil: alloc(1),
                 cells: 1,
                 current_is_b: false,
                 grid_primed: AtomicBool::new(false),
