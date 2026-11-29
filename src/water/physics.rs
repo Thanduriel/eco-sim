@@ -1494,6 +1494,241 @@ pub(super) fn integrate_half<F: Float + LaunchArg>(
     vel_half[p + 3] = F::new(0.0_f32);
 }
 
+/// `integrate_half` fused with the PREVIOUS substep's `finish_verlet` half-kick. Both
+/// kicks use the same `acc` — the previous end-of-step force, which is exactly what the
+/// previous finish added and what this substep's half-kick reuses — so the velocity
+/// update is two sequential `+ acc * ht` adds: bit-identical to `finish_verlet(k)`
+/// immediately followed by `integrate_half(k+1)` (same operands, same add order, same
+/// guard point between them). Also performs the delta-SPH staging
+/// (`rho_prev[i] = state[i]` of the previous substep's density — the per-particle copy
+/// `finish_verlet_copy_rho` used to do after the previous force; the upcoming density
+/// pass reads `rho_prev` only after this kernel completes, queue-ordered). This folds
+/// one elementwise dispatch per tick (4 finish launches -> 1, and only the LAST
+/// substep's finish still runs separately, since there is no next integrate to fold
+/// into).
+#[cube(launch_unchecked)]
+pub(super) fn integrate_half_finish<F: Float + LaunchArg>(
+    pos_in: &[F],
+    vel_in: &[F],
+    acc_in: &[F],
+    delta: &[F],
+    pos_out: &mut [F],
+    vel_half: &mut [F],
+    terrain: &[F],
+    prev_state: &[F],
+    rho_prev: &mut [F],
+    dt: F,
+    gravity: F,
+    domain_size: F,
+    friction: F,
+    xsph: F,
+    h: F,
+    tx: usize,
+    ty: usize,
+    num: usize,
+    periodic: u32,
+) {
+    let i = ABSOLUTE_POS_X as usize;
+    if i >= num {
+        terminate!();
+    }
+    let p = i * 4;
+
+    let ht = dt * F::new(0.5_f32);
+    // (1) Previous substep's finish: `vel += (acc - g) * dt/2` — the same first add the
+    // two-kernel sequence performed at the end of the previous substep.
+    let mut vx = vel_in[p] + acc_in[p] * ht;
+    let mut vy = vel_in[p + 1] + (acc_in[p + 1] - gravity) * ht;
+    let mut vz = vel_in[p + 2] + acc_in[p + 2] * ht;
+    // Blast containment (identical to `finish_verlet`): kill NaN, cap |v| at 40 m/s.
+    if !(vx - vx == F::new(0.0_f32)) {
+        vx = F::new(0.0_f32);
+    }
+    if !(vy - vy == F::new(0.0_f32)) {
+        vy = F::new(0.0_f32);
+    }
+    if !(vz - vz == F::new(0.0_f32)) {
+        vz = F::new(0.0_f32);
+    }
+    let vm2 = vx * vx + vy * vy + vz * vz;
+    let v_max2 = F::new(1600.0_f32);
+    if vm2 > v_max2 {
+        let scale = F::new(40.0_f32) / vm2.sqrt();
+        vx = vx * scale;
+        vy = vy * scale;
+        vz = vz * scale;
+    }
+    // (2) This substep's half kick: `vel += (acc - g) * dt/2` (the SAME acc).
+    vx = vx + acc_in[p] * ht;
+    vy = vy + (acc_in[p + 1] - gravity) * ht;
+    vz = vz + acc_in[p + 2] * ht;
+
+    // XSPH (Monaghan): advect with the velocity-smoothed v-bar. The neighbor sum is
+    // folded into the force pass (raw velocities — see `compute_force`); here the
+    // precomputed increment is applied, guarded so a stale/zero delta is inert when
+    // xsph == 0.
+    if xsph > F::new(0.0_f32) {
+        vx = vx + xsph * delta[p];
+        vy = vy + xsph * delta[p + 1];
+        vz = vz + xsph * delta[p + 2];
+    }
+
+    let mut x = pos_in[p] + vx * dt;
+    let mut y = pos_in[p + 1] + vy * dt;
+    let mut z = pos_in[p + 2] + vz * dt;
+
+    if periodic == 1 {
+        // Wrap into [0, domain) on all axes; no walls, no terrain, no friction.
+        x = x - domain_size * (x / domain_size).floor();
+        y = y - domain_size * (y / domain_size).floor();
+        z = z - domain_size * (z / domain_size).floor();
+    } else {
+    if periodic == 2 {
+        // Periodic x/z with a hard floor. The contact stand-off is half a particle
+        // spacing (s = h/1.3): a layer resting ON the wall plane (y=0) would double-count
+        // with its own mirror ghost (the classic MPM resolution requires the equilibrium
+        // stand-off instead of a hard plane).
+        x = x - domain_size * (x / domain_size).floor();
+        z = z - domain_size * (z / domain_size).floor();
+        let floor_rest = F::new(0.5_f32) * (h / F::new(1.3_f32));
+        if y < floor_rest {
+            y = floor_rest;
+            if vy < F::new(0.0_f32) {
+                vy = F::new(0.0_f32);
+            }
+            let damp = (F::new(1.0_f32) - friction * dt).max(F::new(0.0_f32));
+            vx = vx * damp;
+            vz = vz * damp;
+        }
+    } else {
+    // World walls (closed box). The clamp uses the SAME stand-off as the periodic
+    // floor: a layer resting exactly ON the wall plane (z = domain_size) has its
+    // renormalization distance collapse to d = 0 -> c(0) = 0.5 -> density x2 -> EoS
+    // eruption of the pile (measured rho 1.5 rho0, p ~ 1 MPa at the corner).
+    let floor_rest = F::new(0.5_f32) * (h / F::new(1.3_f32));
+    if x < floor_rest {
+        x = floor_rest;
+        vx = F::new(0.0_f32);
+    }
+    if x > domain_size - floor_rest {
+        x = domain_size - floor_rest;
+        vx = F::new(0.0_f32);
+    }
+    if z < floor_rest {
+        z = floor_rest;
+        vz = F::new(0.0_f32);
+    }
+    if z > domain_size - floor_rest {
+        z = domain_size - floor_rest;
+        vz = F::new(0.0_f32);
+    }
+
+    // Terrain: bilinear height and gradient at (x, z).
+    let th = domain_size / F::cast_from(tx as f32);
+    let fx = x / th;
+    let fz = z / th;
+    let frac_x = clamp(fx - fx.floor(), F::new(0.0_f32), F::new(1.0_f32));
+    let frac_z = clamp(fz - fz.floor(), F::new(0.0_f32), F::new(1.0_f32));
+    let x0 = usize::cast_from(clamp(fx, F::new(0.0_f32), F::cast_from((tx - 1) as f32)));
+    let x1 = usize::cast_from(clamp(
+        fx + F::new(1.0_f32),
+        F::new(0.0_f32),
+        F::cast_from((tx - 1) as f32),
+    ));
+    let z0 = usize::cast_from(clamp(fz, F::new(0.0_f32), F::cast_from((ty - 1) as f32)));
+    let z1 = usize::cast_from(clamp(
+        fz + F::new(1.0_f32),
+        F::new(0.0_f32),
+        F::cast_from((ty - 1) as f32),
+    ));
+
+    let b00 = terrain[x0 + z0 * tx];
+    let b10 = terrain[x1 + z0 * tx];
+    let b01 = terrain[x0 + z1 * tx];
+    let b11 = terrain[x1 + z1 * tx];
+
+    let b = b00 * (F::new(1.0_f32) - frac_x) * (F::new(1.0_f32) - frac_z)
+        + b10 * frac_x * (F::new(1.0_f32) - frac_z)
+        + b01 * (F::new(1.0_f32) - frac_x) * frac_z
+        + b11 * frac_x * frac_z;
+
+    let gx = (b10 - b00) / th;
+    let gz = (b01 - b00) / th;
+
+    let eps = F::new(0.001_f32);
+    let pen = b + eps - y;
+    if pen > F::new(0.0_f32) {
+        // Surface normal (y-up).
+        let nx = -F::new(2.0_f32) * gx;
+        let nz = -F::new(2.0_f32) * gz;
+        let n_mag = (nx * nx + F::new(1.0_f32) + nz * nz).sqrt();
+        let nx = nx / n_mag;
+        let ny = F::new(1.0_f32) / n_mag;
+        let nz = nz / n_mag;
+
+        // SHALLOW penetration: push along the normal at up to 0.1 m/step (fast
+        // absorption of slamming/compression; normal transient penetrations stay far
+        // below that) and reflect the normal velocity.
+        //
+        // DEEP burial (pen >= 2 particle spacings -- e.g. water spawned or terrain
+        // edited into the solid): RESCUE straight up to the local surface with zero
+        // vertical velocity. Capped-normal pushes make buried particles swim through
+        // the fluid at up to 24 m/s (0.1 m/step displacement cap) and a full normal
+        // projection can deposit them INSIDE the pool (overlap shock -> 139 m/s); the
+        // rescue reassembles them on the surface, where they fall/slide back into the
+        // fluid. (A vertical-only push stays wrong ONLY for shallow penetration:
+        // sliding particles would pop on top of steep faces -- hence the two regimes.)
+        let deep = F::new(2.0_f32) * (h / F::new(1.3_f32));
+        if pen > deep {
+            y = b + F::new(0.5_f32) * (h / F::new(1.3_f32));
+            vy = F::new(0.0_f32);
+        } else {
+            let push = pen.min(F::new(0.1_f32));
+            x = x + push * nx;
+            y = y + push * ny;
+            z = z + push * nz;
+
+            let vn = vx * nx + vy * ny + vz * nz;
+            if vn < F::new(0.0_f32) {
+                vx = vx - vn * nx;
+                vy = vy - vn * ny;
+                vz = vz - vn * nz;
+            }
+        }
+        let damp = (F::new(1.0_f32) - friction * dt).max(F::new(0.0_f32));
+        vx = vx * damp;
+        vy = vy * damp;
+        vz = vz * damp;
+    }
+    }
+    }
+
+    // NaN positions would poison the neighbor grid and every later read; keep the
+    // pre-step position if a component went non-finite (the velocity guard in
+    // `finish_verlet` already zeroes the blast).
+    if !(x - x == F::new(0.0_f32)) {
+        x = pos_in[p];
+    }
+    if !(y - y == F::new(0.0_f32)) {
+        y = pos_in[p + 1];
+    }
+    if !(z - z == F::new(0.0_f32)) {
+        z = pos_in[p + 2];
+    }
+    pos_out[p] = x;
+    pos_out[p + 1] = y;
+    pos_out[p + 2] = z;
+    pos_out[p + 3] = F::new(0.0_f32);
+    vel_half[p] = vx;
+    vel_half[p + 1] = vy;
+    vel_half[p + 2] = vz;
+    vel_half[p + 3] = F::new(0.0_f32);
+    // delta-SPH staging (the copy `finish_verlet_copy_rho` used to do for the PREVIOUS
+    // substep's density; dead when diffusion == 0, where `compute_density` guards its
+    // `rho_prev` loads).
+    rho_prev[p] = prev_state[p];
+}
+
 /// Velocity-Verlet completion: `vel += (acc - g) * dt/2` (in place; each particle only
 /// touches its own slot).
 #[cube(launch_unchecked)]
@@ -2175,7 +2410,11 @@ pub(super) fn sph_tick(
     // half-kicked velocity — standard velocity-Verlet). `acc_last` tracks it: the
     // priming's acc for the first substep, then the last end-of-step force's acc.
     let mut acc_last: &Handle = if p.current_is_b { &p.acc_a } else { &p.acc_b };
-    for _ in 0..substeps {
+    // The previous substep's density (staged into `rho_prev` by the fused kernel —
+    // the delta-SPH copy; dead when diffusion == 0, where the loads are guarded). Only
+    // read by k >= 1 fused integrates, after the priming/first density wrote it.
+    let mut state_prev: &Handle = if p.current_is_b { &p.state_b } else { &p.state_a };
+    for k in 0..substeps {
         let (pos_in, vel_in, pos_out, vel_out, state, acc) = if use_b {
             (&p.pos_b, &p.vel_b, &p.pos_a, &p.vel_a, &p.state_a, &p.acc_a)
         } else {
@@ -2198,29 +2437,64 @@ pub(super) fn sph_tick(
             acc_last
         };
         // (b) Half integration + boundary contact -> `pos_out` / `vel_out` (v^{n+1/2}).
+        //  * delta-SPH on: plain half-kick (the full-recompute scheme; folding would use
+        //    the START force for the previous finish instead of the END force — a real
+        //    difference for the velocity-dependent dissipative terms, breaking the
+        //    bit-identical-to-sph_substep pin).
+        //  * k == 0: plain half-kick (the very first substep has no previous finish).
+        //  * k >= 1: fused with the previous substep's finish (both kicks use
+        //    `acc_use`, so it is bit-identical to finish(k-1); integrate(k) — see
+        //    `integrate_half_finish`).
         unsafe {
-            integrate_half::launch_unchecked::<f32>(
-                client,
-                CubeCount::Static(wgs, 1, 1),
-                CubeDim::new_1d(dim),
-                BufferArg::from_raw_parts(pos_in.clone(), num * 4),
-                BufferArg::from_raw_parts(vel_in.clone(), num * 4),
-                BufferArg::from_raw_parts(acc_use.clone(), num * 4),
-                BufferArg::from_raw_parts(p.xsph_delta.clone(), num * 4),
-                BufferArg::from_raw_parts(pos_out.clone(), num * 4),
-                BufferArg::from_raw_parts(vel_out.clone(), num * 4),
-                BufferArg::from_raw_parts(p.terrain.clone(), p.terrain_x * p.terrain_y),
-                dt,
-                gravity,
-                domain,
-                friction,
-                xsph,
-                h,
-                p.terrain_x,
-                p.terrain_y,
-                num,
-                boundary as u32,
-            );
+            if diffusion > 0.0_f32 || k == 0 {
+                integrate_half::launch_unchecked::<f32>(
+                    client,
+                    CubeCount::Static(wgs, 1, 1),
+                    CubeDim::new_1d(dim),
+                    BufferArg::from_raw_parts(pos_in.clone(), num * 4),
+                    BufferArg::from_raw_parts(vel_in.clone(), num * 4),
+                    BufferArg::from_raw_parts(acc_use.clone(), num * 4),
+                    BufferArg::from_raw_parts(p.xsph_delta.clone(), num * 4),
+                    BufferArg::from_raw_parts(pos_out.clone(), num * 4),
+                    BufferArg::from_raw_parts(vel_out.clone(), num * 4),
+                    BufferArg::from_raw_parts(p.terrain.clone(), p.terrain_x * p.terrain_y),
+                    dt,
+                    gravity,
+                    domain,
+                    friction,
+                    xsph,
+                    h,
+                    p.terrain_x,
+                    p.terrain_y,
+                    num,
+                    boundary as u32,
+                );
+            } else {
+                integrate_half_finish::launch_unchecked::<f32>(
+                    client,
+                    CubeCount::Static(wgs, 1, 1),
+                    CubeDim::new_1d(dim),
+                    BufferArg::from_raw_parts(pos_in.clone(), num * 4),
+                    BufferArg::from_raw_parts(vel_in.clone(), num * 4),
+                    BufferArg::from_raw_parts(acc_use.clone(), num * 4),
+                    BufferArg::from_raw_parts(p.xsph_delta.clone(), num * 4),
+                    BufferArg::from_raw_parts(pos_out.clone(), num * 4),
+                    BufferArg::from_raw_parts(vel_out.clone(), num * 4),
+                    BufferArg::from_raw_parts(p.terrain.clone(), p.terrain_x * p.terrain_y),
+                    BufferArg::from_raw_parts(state_prev.clone(), num * 4),
+                    BufferArg::from_raw_parts(p.rho_prev.clone(), num * 4),
+                    dt,
+                    gravity,
+                    domain,
+                    friction,
+                    xsph,
+                    h,
+                    p.terrain_x,
+                    p.terrain_y,
+                    num,
+                    boundary as u32,
+                );
+            }
         }
         // (c) Grid at the new positions.
         if neighbor == NeighborSearch::UniformGrid {
@@ -2231,6 +2505,9 @@ pub(super) fn sph_tick(
         // (e) Force at (x^{n+1}, v^{n+1/2}).
         launch_force(client, p, pos_out, vel_out, acc, params);
         // (f) Finish the Verlet step (and stage rho_prev for delta-SPH when enabled).
+        //  * delta-SPH on: every substep (needs this substep's END force and density).
+        //  * delta-SPH off: ONLY the last substep — the earlier finishes fold into the
+        //    next substep's integrate (4 finish dispatches/tick -> 1).
         unsafe {
             if diffusion > 0.0_f32 {
                 finish_verlet_copy_rho::launch_unchecked::<f32>(
@@ -2245,7 +2522,7 @@ pub(super) fn sph_tick(
                     gravity,
                     num,
                 );
-            } else {
+            } else if k == substeps - 1 {
                 finish_verlet::launch_unchecked::<f32>(
                     client,
                     CubeCount::Static(wgs, 1, 1),
@@ -2263,6 +2540,7 @@ pub(super) fn sph_tick(
         // substep's half-step reuses it (positions match, velocity one half-step stale
         // in the dissipative terms only).
         acc_last = acc;
+        state_prev = state;
     }
     p.current_is_b = use_b;
     // The last evaluation ran at the current positions: tile the next tick's reuse on it.
@@ -2587,7 +2865,14 @@ pub fn run_water(
     }
 
     sph_tick(client, &mut p, sph, dt, sub as usize);
-    // Debug splat: clear counts, scatter particles, convert to texels.
+    // Debug splat (F5 water-count overlay): clear counts, scatter particles, convert
+    // to texels — but ONLY when that overlay is actually displayed. The stream is an
+    // n-sized scatter + two cell-sized dispatches every tick (measured ~0.5 ms/tick of
+    // the profile "vis" row at 16,000) — pure waste when F5 is off (the default). The
+    // Phase-3 surface stream below is NOT gated (render + the curvature tension both
+    // need it every tick); and the first tick after F5 is selected recomputes (the
+    // selection system writes `active`/`source` before this runs, or at worst the
+    // overlay lags one tick).
     let dim = LAUNCH_DIM;
     let cells_sq = p.cells * p.cells;
     let (cur_pos, _cur_vel) = if p.current_is_b {
@@ -2595,33 +2880,37 @@ pub fn run_water(
     } else {
         (&p.pos_a, &p.vel_a)
     };
-    unsafe {
-        splat_clear::launch_unchecked::<u32>(
-            client,
-            CubeCount::Static(cells_sq.div_ceil(dim as usize) as u32, 1, 1),
-            CubeDim::new_1d(dim),
-            BufferArg::from_raw_parts(p.splat_counts.clone(), cells_sq),
-            p.cells,
-        );
-        particle_to_splat::launch_unchecked::<u32, f32>(
-            client,
-            CubeCount::Static(p.num.div_ceil(dim as usize) as u32, 1, 1),
-            CubeDim::new_1d(dim),
-            BufferArg::from_raw_parts(cur_pos.clone(), p.num * 4),
-            BufferArg::from_raw_parts(p.splat_counts.clone(), p.cells * p.cells),
-            crate::domain::SIZE_F32.x,
-            p.cells as f32,
-            p.num,
-        );
-        counts_to_texels::launch_unchecked::<u32, f32>(
-            client,
-            CubeCount::Static(cells_sq.div_ceil(dim as usize) as u32, 1, 1),
-            CubeDim::new_1d(dim),
-            BufferArg::from_raw_parts(p.splat_counts.clone(), cells_sq),
-            BufferArg::from_raw_parts(p.splat.clone(), cells_sq * 4),
-            wp.debug_count_scale,
-            p.cells,
-        );
+    let water_vis_on =
+        field_vis_gpu.active && field_vis_gpu.source == gpu::FieldVisSource::Water;
+    if water_vis_on {
+        unsafe {
+            splat_clear::launch_unchecked::<u32>(
+                client,
+                CubeCount::Static(cells_sq.div_ceil(dim as usize) as u32, 1, 1),
+                CubeDim::new_1d(dim),
+                BufferArg::from_raw_parts(p.splat_counts.clone(), cells_sq),
+                p.cells,
+            );
+            particle_to_splat::launch_unchecked::<u32, f32>(
+                client,
+                CubeCount::Static(p.num.div_ceil(dim as usize) as u32, 1, 1),
+                CubeDim::new_1d(dim),
+                BufferArg::from_raw_parts(cur_pos.clone(), p.num * 4),
+                BufferArg::from_raw_parts(p.splat_counts.clone(), p.cells * p.cells),
+                crate::domain::SIZE_F32.x,
+                p.cells as f32,
+                p.num,
+            );
+            counts_to_texels::launch_unchecked::<u32, f32>(
+                client,
+                CubeCount::Static(cells_sq.div_ceil(dim as usize) as u32, 1, 1),
+                CubeDim::new_1d(dim),
+                BufferArg::from_raw_parts(p.splat_counts.clone(), cells_sq),
+                BufferArg::from_raw_parts(p.splat.clone(), cells_sq * 4),
+                wp.debug_count_scale,
+                p.cells,
+            );
+        }
     }
 
     let (water_buf, water_off) = gpu_buffer_of(client, &p.splat);
