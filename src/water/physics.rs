@@ -285,13 +285,17 @@ pub struct WaterParticles {
 
 /// Copies the latest density into the `rho_prev` scratch (deterministic delta-SPH input).
 #[cube(launch_unchecked)]
-pub(super) fn copy_rho_prev<F: Float + LaunchArg>(state: &[F], rho_prev: &mut [F], num: usize) {
+pub(super) fn copy_rho_prev<F: Float + LaunchArg>(
+    state: &[Vector<F, Const<4>>],
+    rho_prev: &mut [F],
+    num: usize,
+) {
     let i = ABSOLUTE_POS_X as usize;
     if i >= num {
         terminate!();
     }
     let p = i * 4;
-    rho_prev[p] = state[p];
+    rho_prev[p] = state[i].extract(0usize);
 }
 
 /// Zero the per-cell counters.
@@ -307,7 +311,7 @@ pub(super) fn grid_zero<I: Int + LaunchArg>(counts: &mut [I], cells: usize) {
 /// radius (2h), so a 3x3x3 cell window fully covers the kernel support.
 #[cube(launch_unchecked)]
 pub(super) fn grid_count<F: Float + LaunchArg, I: Int + LaunchArg>(
-    pos: &[F],
+    pos: &[Vector<F, Const<4>>],
     counts: &[Atomic<I>],
     cell_inv: F,
     cx: usize,
@@ -319,19 +323,19 @@ pub(super) fn grid_count<F: Float + LaunchArg, I: Int + LaunchArg>(
     if i >= num {
         terminate!();
     }
-    let p = i * 4;
+    let pv = pos[i];
     let x = clamp(
-        pos[p] * cell_inv,
+        pv.extract(0usize) * cell_inv,
         F::new(0.0_f32),
         F::cast_from((cx - 1) as f32),
     );
     let y = clamp(
-        pos[p + 1] * cell_inv,
+        pv.extract(1usize) * cell_inv,
         F::new(0.0_f32),
         F::cast_from((cy - 1) as f32),
     );
     let z = clamp(
-        pos[p + 2] * cell_inv,
+        pv.extract(2usize) * cell_inv,
         F::new(0.0_f32),
         F::cast_from((cz - 1) as f32),
     );
@@ -430,7 +434,7 @@ pub(super) fn grid_inner_scan<I: Int + LaunchArg>(
 /// claimed and stay zero.)
 #[cube(launch_unchecked)]
 pub(super) fn grid_scatter<F: Float + LaunchArg, I: Int + LaunchArg>(
-    pos: &[F],
+    pos: &[Vector<F, Const<4>>],
     scan: &[I],
     counts: &[Atomic<I>],
     list: &mut [I],
@@ -444,19 +448,19 @@ pub(super) fn grid_scatter<F: Float + LaunchArg, I: Int + LaunchArg>(
     if i >= num {
         terminate!();
     }
-    let p = i * 4;
+    let pv = pos[i];
     let x = clamp(
-        pos[p] * cell_inv,
+        pv.extract(0usize) * cell_inv,
         F::new(0.0_f32),
         F::cast_from((cx - 1) as f32),
     );
     let y = clamp(
-        pos[p + 1] * cell_inv,
+        pv.extract(1usize) * cell_inv,
         F::new(0.0_f32),
         F::cast_from((cy - 1) as f32),
     );
     let z = clamp(
-        pos[p + 2] * cell_inv,
+        pv.extract(2usize) * cell_inv,
         F::new(0.0_f32),
         F::cast_from((cz - 1) as f32),
     );
@@ -478,15 +482,15 @@ pub(super) fn grid_scatter<F: Float + LaunchArg, I: Int + LaunchArg>(
 /// CPU-runtime tests); `use_grid=1` iterates the 3x3x3 cell neighborhood.
 #[cube(launch_unchecked)]
 pub(super) fn compute_density<F: Float + LaunchArg, I: Int + LaunchArg>(
-    pos: &[F],
+    pos: &[Vector<F, Const<4>>],
     scan: &[I],
     list: &[I],
-    state: &mut [F],
+    state: &mut [Vector<F, Const<4>>],
     rho_prev: &[F],
     // Per-particle cached pressure data [p/rho², rho, 0, 0], consumed by the force
     // pass so it needs no `state` read and no per-pair 1/rho_j² division (the values
     // are the same expressions the force pass used to compute inline).
-    cache: &mut [F],
+    cache: &mut [Vector<F, Const<4>>],
     terrain: &[F],
     tx: usize,
     ty: usize,
@@ -511,7 +515,7 @@ pub(super) fn compute_density<F: Float + LaunchArg, I: Int + LaunchArg>(
     // Curvature-gate stream (see `cohesion_gate`): one-tick-old `[tx, ty, tz, surf_y]`
     // per surface cell; a 1-element dummy when `curv_thresh == 0` (the Rig never runs
     // the surface stream).
-    surf: &[F],
+    surf: &[Vector<F, Const<4>>],
     curv_thresh: F,
     surf_cells: usize,
 ) {
@@ -519,18 +523,20 @@ pub(super) fn compute_density<F: Float + LaunchArg, I: Int + LaunchArg>(
     if i >= num {
         terminate!();
     }
-    let p = i * 4;
-    let xi = pos[p];
-    let yi = pos[p + 1];
-    let zi = pos[p + 2];
+    let pv = pos[i];
+    let xi = pv.extract(0usize);
+    let yi = pv.extract(1usize);
+    let zi = pv.extract(2usize);
 
     let support2 = F::new(4.0_f32) * h2;
     let mut rho = F::new(0.0_f32);
+    let mut rho_eff = F::new(0.0_f32);
     // delta-SPH density diffusion accumulation (uses the previous pass's densities).
     // The whole term is dead when `diffusion == 0` (production default): guard the
     // rho_prev loads — they are a second per-neighbor array read, i.e. ~half the
     // density sweep's memory traffic.
     let mut diff = F::new(0.0_f32);
+    let p = i * 4;
     let rho_prev_i = if diffusion > F::new(0.0_f32) {
         rho_prev[p]
     } else {
@@ -540,10 +546,10 @@ pub(super) fn compute_density<F: Float + LaunchArg, I: Int + LaunchArg>(
     if use_grid == 0 {
         for j in 0..num {
             {
-                let pj = j * 4;
-                let mut dx = xi - pos[pj];
-                let mut dy = yi - pos[pj + 1];
-                let mut dz = zi - pos[pj + 2];
+                let pvj = pos[j];
+                let mut dx = xi - pvj.extract(0usize);
+                let mut dy = yi - pvj.extract(1usize);
+                let mut dz = zi - pvj.extract(2usize);
                 if periodic == 1 {
                     let half = domain * F::new(0.5_f32);
                     if dx > half {
@@ -599,10 +605,10 @@ pub(super) fn compute_density<F: Float + LaunchArg, I: Int + LaunchArg>(
                     }
                     rho = rho + mass * w;
                     if diffusion > F::new(0.0_f32) {
-                        let rho_bar_prev = (rho_prev[pj] + rho_prev_i) * F::new(0.5_f32);
+                        let rho_bar_prev = (rho_prev[j * 4] + rho_prev_i) * F::new(0.5_f32);
                         diff = diff
                             + (mass / rho_bar_prev)
-                                * ((rho_prev[pj] - rho_prev_i) / rho_prev_i)
+                                * ((rho_prev[j * 4] - rho_prev_i) / rho_prev_i)
                                 * dw_dq
                                 / h;
                     }
@@ -644,10 +650,10 @@ pub(super) fn compute_density<F: Float + LaunchArg, I: Int + LaunchArg>(
                         for k in r_start..r_end {
                             let j = usize::cast_from(list[k]);
                             {
-                                let pj = j * 4;
-                                let dx = xi - pos[pj];
-                                let dy = yi - pos[pj + 1];
-                                let dz = zi - pos[pj + 2];
+                                let pvj = pos[j];
+                                let dx = xi - pvj.extract(0usize);
+                                let dy = yi - pvj.extract(1usize);
+                                let dz = zi - pvj.extract(2usize);
                                 let r2 = dx * dx + dy * dy + dz * dz;
                                 if r2 < support2 {
                                     let q = (r2).sqrt() / h;
@@ -909,9 +915,9 @@ pub(super) fn compute_density<F: Float + LaunchArg, I: Int + LaunchArg>(
         // ~0.5 -> c = 0.25, exact for the corner; the inclusion-exclusion overlap of
         // two planes is bounded by this cap, so steeper wedges stay finite).
         let corr = (F::new(1.0_f32) - below).max(F::new(0.25_f32));
-        state[p] = (rho + diffusion * diff) / corr;
+        rho_eff = (rho + diffusion * diff) / corr;
     } else {
-        state[p] = rho + diffusion * diff;
+        rho_eff = rho + diffusion * diff;
     }
     // RAW summed density (pre-correction, pre-clamp): the free-surface/membrane key —
     // the film/surface shell has truncated support (raw < 0.95 rho0) while the
@@ -921,36 +927,43 @@ pub(super) fn compute_density<F: Float + LaunchArg, I: Int + LaunchArg>(
     // Clamp at rho0: no negative (tensile) pressure. This avoids the classical WCSPH
     // pairwise tensile instability, which would otherwise collapse a column into a
     // monolayer (fluid "sticking" to itself).
-    let ratio = state[p].max(rho0 * rho_min_frac) / rho0;
-    state[p + 1] = b * (ratio.powf(gamma) - F::new(1.0_f32));
-    state[p + 2] = F::new(0.0_f32);
-    state[p + 3] = F::new(0.0_f32);
-    cache[p] = state[p + 1] * (F::new(1.0_f32) / (state[p] * state[p]));
-    cache[p + 1] = state[p];
+    let ratio = rho_eff.max(rho0 * rho_min_frac) / rho0;
+    let eos = b * (ratio.powf(gamma) - F::new(1.0_f32));
+    let mut st = Vector::<F, Const<4>>::empty();
+    st.insert(0usize, rho_eff);
+    st.insert(1usize, eos);
+    st.insert(2usize, F::new(0.0_f32));
+    st.insert(3usize, F::new(0.0_f32));
+    state[i] = st;
+    let mut ca = Vector::<F, Const<4>>::empty();
+    ca.insert(0usize, eos * (F::new(1.0_f32) / (rho_eff * rho_eff)));
+    ca.insert(1usize, rho_eff);
     // Unclamped density fraction (boundary-corrected): the free-surface/membrane gate
     // for the cohesion force (see `compute_force`) — the bulk sits at >= ~1.0 and the
     // film/surface shell below, so a pair test on this keeps the tension in the skin
     // instead of squeezing the whole volume.
-    cache[p + 2] = raw_rho / rho0;
-    // Curvature-gate flag (cache[p+3] is otherwise unused): 1 when the particle sits in
-    // a surface cell whose heightfield kappa exceeds the cohesion gate threshold, else 0.
-    // One-tick-old stream (computed at the end of the previous tick); the cohesion pair
-    // test in `compute_force` reads it for free (same cache group as the raw-density
-    // gate). The test path (curv_thresh == 0) never reads `surf`.
+    ca.insert(2usize, raw_rho / rho0);
+    // Curvature-gate flag (cache lane 3 is otherwise unused): 1 when the particle sits
+    // in a surface cell whose heightfield kappa exceeds the cohesion gate threshold,
+    // else 0. One-tick-old stream (computed at the end of the previous tick); the
+    // cohesion pair test in `compute_force` reads it for free (same cache group as the
+    // raw-density gate). The test path (curv_thresh == 0) never reads `surf`.
     if curv_thresh > F::new(0.0_f32) {
         let cell_inv_s = F::cast_from(surf_cells as f32) / domain;
         let sx = clamp(xi * cell_inv_s, F::new(0.0_f32), F::cast_from((surf_cells - 1) as f32));
         let sz = clamp(zi * cell_inv_s, F::new(0.0_f32), F::cast_from((surf_cells - 1) as f32));
-        let si = (usize::cast_from(sx) + surf_cells * usize::cast_from(sz)) * 4;
-        let kx = surf[si];
-        let ky = surf[si + 1];
-        let kz = surf[si + 2];
+        let si = usize::cast_from(sx) + surf_cells * usize::cast_from(sz);
+        let sv = surf[si];
+        let kx = sv.extract(0usize);
+        let ky = sv.extract(1usize);
+        let kz = sv.extract(2usize);
         if kx * kx + ky * ky + kz * kz > curv_thresh * curv_thresh {
-            cache[p + 3] = F::new(1.0_f32);
+            ca.insert(3usize, F::new(1.0_f32));
         } else {
-            cache[p + 3] = F::new(0.0_f32);
+            ca.insert(3usize, F::new(0.0_f32));
         }
     }
+    cache[i] = ca;
 }
 
 /// Curvature-normalized surface-tension stream: reads the per-cell max-height field
@@ -966,7 +979,7 @@ pub(super) fn compute_density<F: Float + LaunchArg, I: Int + LaunchArg>(
 #[cube(launch_unchecked)]
 pub(super) fn surface_curvature<F: Float + LaunchArg, I: Int + LaunchArg>(
     maxes: &[I],
-    out: &mut [F],
+    out: &mut [Vector<F, Const<4>>],
     cell_inv: F,
     cells: usize,
 ) {
@@ -993,28 +1006,29 @@ pub(super) fn surface_curvature<F: Float + LaunchArg, I: Int + LaunchArg>(
     let base = F::new(1.0_f32) + zx * zx + zz * zz;
     let kappa = -(zxx + zzz) / base.powf(F::new(1.5_f32));
     let s = base.sqrt();
-    let o = i * 4;
-    out[o] = kappa * zx / s;
-    out[o + 1] = -kappa / s;
-    out[o + 2] = kappa * zz / s;
-    out[o + 3] = hc;
+    let mut ov = Vector::<F, Const<4>>::empty();
+    ov.insert(0usize, kappa * zx / s);
+    ov.insert(1usize, -kappa / s);
+    ov.insert(2usize, kappa * zz / s);
+    ov.insert(3usize, hc);
+    out[i] = ov;
 }
 
 /// WCSPH accelerations: pressure gradient only (dense; viscosity added next).
 #[cube(launch_unchecked)]
 pub(super) fn compute_force<F: Float + LaunchArg, I: Int + LaunchArg>(
-    pos: &[F],
-    vel: &[F],
+    pos: &[Vector<F, Const<4>>],
+    vel: &[Vector<F, Const<4>>],
     // [p/rho², rho, 0, 0] per particle, written by `compute_density` right before.
-    cache: &[F],
+    cache: &[Vector<F, Const<4>>],
     scan: &[I],
     list: &[I],
-    acc: &mut [F],
+    acc: &mut [Vector<F, Const<4>>],
     // XSPH velocity increment (raw velocities; see the doc comment below). The force
     // pass already visits every in-support neighbor and reads vel[pj], so summing the
     // smoothing term here costs almost nothing — the old separate `xsph_pass` was a
     // third full sweep over the same 3x3x3 window (the largest single kernel at scale).
-    delta: &mut [F],
+    delta: &mut [Vector<F, Const<4>>],
     h: F,
     h2: F,
     sigma: F,
@@ -1035,7 +1049,7 @@ pub(super) fn compute_force<F: Float + LaunchArg, I: Int + LaunchArg>(
     // cell, the tension coefficient, and the surface cells per axis (the surface grid
     // spans the whole domain, so cell size = domain / surf_cells). `surf` is a 1-element
     // dummy when `tension == 0` (the Rig never runs the surface stream).
-    surf: &[F],
+    surf: &[Vector<F, Const<4>>],
     tension: F,
     curv_thresh: F,
     surf_cells: usize,
@@ -1044,12 +1058,19 @@ pub(super) fn compute_force<F: Float + LaunchArg, I: Int + LaunchArg>(
     if i >= num {
         terminate!();
     }
-    let p = i * 4;
-    let xi = pos[p];
-    let yi = pos[p + 1];
-    let zi = pos[p + 2];
-    let k_i = cache[p];
-    let rho_i = cache[p + 1];
+    let pv = pos[i];
+    let xi = pv.extract(0usize);
+    let yi = pv.extract(1usize);
+    let zi = pv.extract(2usize);
+    let cv = cache[i];
+    let k_i = cv.extract(0usize);
+    let rho_i = cv.extract(1usize);
+    let own_raw = cv.extract(2usize);
+    let own_curv = cv.extract(3usize);
+    let vv = vel[i];
+    let vxi = vv.extract(0usize);
+    let vyi = vv.extract(1usize);
+    let vzi = vv.extract(2usize);
 
     let support2 = F::new(4.0_f32) * h2;
     let mut ax = F::new(0.0_f32);
@@ -1066,10 +1087,10 @@ pub(super) fn compute_force<F: Float + LaunchArg, I: Int + LaunchArg>(
     if use_grid == 0 {
         for j in 0..num {
             if j != i {
-                let pj = j * 4;
-                let mut dx = xi - pos[pj];
-                let mut dy = yi - pos[pj + 1];
-                let mut dz = zi - pos[pj + 2];
+                let pvj = pos[j];
+                let mut dx = xi - pvj.extract(0usize);
+                let mut dy = yi - pvj.extract(1usize);
+                let mut dz = zi - pvj.extract(2usize);
                 if periodic == 1 {
                     let half = domain * F::new(0.5_f32);
                     if dx > half {
@@ -1123,13 +1144,15 @@ pub(super) fn compute_force<F: Float + LaunchArg, I: Int + LaunchArg>(
                 let gx = dx * grad_mag;
                 let gy = dy * grad_mag;
                 let gz = dz * grad_mag;
-                let k_j = cache[pj];
-                let rho_j = cache[pj + 1];
+                let cvj = cache[j];
+                let k_j = cvj.extract(0usize);
+                let rho_j = cvj.extract(1usize);
                 let mut coeff = mass * (k_i + k_j);
 
-                let vx = vel[p] - vel[pj];
-                let vy = vel[p + 1] - vel[pj + 1];
-                let vz = vel[p + 2] - vel[pj + 2];
+                let vvj = vel[j];
+                let vx = vxi - vvj.extract(0usize);
+                let vy = vyi - vvj.extract(1usize);
+                let vz = vzi - vvj.extract(2usize);
                 let vdot = vx * dx + vy * dy + vz * dz;
                 if vdot < F::new(0.0_f32) {
                     let rho_bar = (rho_i + rho_j) * F::new(0.5_f32);
@@ -1160,11 +1183,11 @@ pub(super) fn compute_force<F: Float + LaunchArg, I: Int + LaunchArg>(
                 // is zero exactly where the EoS is stiffest; the same `grad_mag` the
                 // pressure force uses, so it costs nothing.
                 if cohesion > F::new(0.0_f32)
-                    && cache[p + 2] < F::new(0.95_f32)
-                    && cache[pj + 2] < F::new(0.95_f32)
+                    && own_raw < F::new(0.95_f32)
+                    && cvj.extract(2usize) < F::new(0.95_f32)
                     && (curv_thresh <= F::new(0.0_f32)
-                        || cache[p + 3] > F::new(0.5_f32)
-                        || cache[pj + 3] > F::new(0.5_f32))
+                        || own_curv > F::new(0.5_f32)
+                        || cvj.extract(3usize) > F::new(0.5_f32))
                 {
                     let f = cohesion * mass * mass * grad_mag;
                     ax = ax + f * dx;
@@ -1210,10 +1233,10 @@ pub(super) fn compute_force<F: Float + LaunchArg, I: Int + LaunchArg>(
                         for k in r_start..r_end {
                             let j = usize::cast_from(list[k]);
                             if j != i {
-                                let pj = j * 4;
-                                let dx = xi - pos[pj];
-                                let dy = yi - pos[pj + 1];
-                                let dz = zi - pos[pj + 2];
+                                let pvj = pos[j];
+                                let dx = xi - pvj.extract(0usize);
+                                let dy = yi - pvj.extract(1usize);
+                                let dz = zi - pvj.extract(2usize);
                                 let r2 = dx * dx + dy * dy + dz * dz;
                                 if r2 < support2 && r2 > F::new(1e-12_f32) {
                                     let r = (r2).sqrt();
@@ -1231,13 +1254,15 @@ pub(super) fn compute_force<F: Float + LaunchArg, I: Int + LaunchArg>(
                                     let gx = dx * grad_mag;
                                     let gy = dy * grad_mag;
                                     let gz = dz * grad_mag;
-                                    let k_j = cache[pj];
-                                    let rho_j = cache[pj + 1];
+                                    let cvj = cache[j];
+                                    let k_j = cvj.extract(0usize);
+                                    let rho_j = cvj.extract(1usize);
                                     let mut coeff = mass * (k_i + k_j);
 
-                                    let vx = vel[p] - vel[pj];
-                                    let vy = vel[p + 1] - vel[pj + 1];
-                                    let vz = vel[p + 2] - vel[pj + 2];
+                                    let vvj = vel[j];
+                                    let vx = vxi - vvj.extract(0usize);
+                                    let vy = vyi - vvj.extract(1usize);
+                                    let vz = vzi - vvj.extract(2usize);
                                     let vdot = vx * dx + vy * dy + vz * dz;
                                     if vdot < F::new(0.0_f32) {
                                         let rho_bar = (rho_i + rho_j) * F::new(0.5_f32);
@@ -1257,11 +1282,11 @@ pub(super) fn compute_force<F: Float + LaunchArg, I: Int + LaunchArg>(
                                     }
                                     // Free-surface/membrane gate + gradient form (dense loop).
                                     if cohesion > F::new(0.0_f32)
-                                        && cache[p + 2] < F::new(0.95_f32)
-                                        && cache[pj + 2] < F::new(0.95_f32)
+                                        && own_raw < F::new(0.95_f32)
+                                        && cvj.extract(2usize) < F::new(0.95_f32)
                                         && (curv_thresh <= F::new(0.0_f32)
-                                            || cache[p + 3] > F::new(0.5_f32)
-                                            || cache[pj + 3] > F::new(0.5_f32))
+                                            || own_curv > F::new(0.5_f32)
+                                            || cvj.extract(3usize) > F::new(0.5_f32))
                                     {
                                         let f = cohesion * mass * mass * grad_mag;
                                         ax = ax + f * dx;
@@ -1287,27 +1312,32 @@ pub(super) fn compute_force<F: Float + LaunchArg, I: Int + LaunchArg>(
         let cell_inv_s = F::cast_from(surf_cells as f32) / domain;
         let sx = clamp(xi * cell_inv_s, F::new(0.0_f32), F::cast_from((surf_cells - 1) as f32));
         let sz = clamp(zi * cell_inv_s, F::new(0.0_f32), F::cast_from((surf_cells - 1) as f32));
-        let si = (usize::cast_from(sx) + surf_cells * usize::cast_from(sz)) * 4;
-        let depth = surf[si + 3] - yi;
+        let si = usize::cast_from(sx) + surf_cells * usize::cast_from(sz);
+        let sv = surf[si];
+        let depth = sv.extract(3usize) - yi;
         let w = if depth <= F::new(0.0_f32) {
             F::new(1.0_f32)
         } else {
             (F::new(1.0_f32) - depth / (F::new(1.5_f32) * h)).max(F::new(0.0_f32))
         };
         let f = tension * w;
-        ax = ax + f * surf[si];
-        ay = ay + f * surf[si + 1];
-        az = az + f * surf[si + 2];
+        ax = ax + f * sv.extract(0usize);
+        ay = ay + f * sv.extract(1usize);
+        az = az + f * sv.extract(2usize);
     }
 
-    acc[p] = ax;
-    acc[p + 1] = ay;
-    acc[p + 2] = az;
-    acc[p + 3] = F::new(0.0_f32);
-    delta[p] = avx;
-    delta[p + 1] = avy;
-    delta[p + 2] = avz;
-    delta[p + 3] = F::new(0.0_f32);
+    let mut av = Vector::<F, Const<4>>::empty();
+    av.insert(0usize, ax);
+    av.insert(1usize, ay);
+    av.insert(2usize, az);
+    av.insert(3usize, F::new(0.0_f32));
+    acc[i] = av;
+    let mut dv = Vector::<F, Const<4>>::empty();
+    dv.insert(0usize, avx);
+    dv.insert(1usize, avy);
+    dv.insert(2usize, avz);
+    dv.insert(3usize, F::new(0.0_f32));
+    delta[i] = dv;
 }
 
 /// Velocity-Verlet half step + boundary contact. Gravity is applied here (y-down is
@@ -1316,12 +1346,12 @@ pub(super) fn compute_force<F: Float + LaunchArg, I: Int + LaunchArg>(
 /// XSPH velocity increment from the merged force pass (applied only when `xsph > 0`).
 #[cube(launch_unchecked)]
 pub(super) fn integrate_half<F: Float + LaunchArg>(
-    pos_in: &[F],
-    vel_in: &[F],
-    acc_in: &[F],
-    delta: &[F],
-    pos_out: &mut [F],
-    vel_half: &mut [F],
+    pos_in: &[Vector<F, Const<4>>],
+    vel_in: &[Vector<F, Const<4>>],
+    acc_in: &[Vector<F, Const<4>>],
+    delta: &[Vector<F, Const<4>>],
+    pos_out: &mut [Vector<F, Const<4>>],
+    vel_half: &mut [Vector<F, Const<4>>],
     terrain: &[F],
     dt: F,
     gravity: F,
@@ -1338,26 +1368,29 @@ pub(super) fn integrate_half<F: Float + LaunchArg>(
     if i >= num {
         terminate!();
     }
-    let p = i * 4;
 
+    let pi = pos_in[i];
+    let vi = vel_in[i];
+    let ai = acc_in[i];
+    let di = delta[i];
     let ht = dt * F::new(0.5_f32);
-    let mut vx = vel_in[p] + acc_in[p] * ht;
-    let mut vy = vel_in[p + 1] + (acc_in[p + 1] - gravity) * ht;
-    let mut vz = vel_in[p + 2] + acc_in[p + 2] * ht;
+    let mut vx = vi.extract(0usize) + ai.extract(0usize) * ht;
+    let mut vy = vi.extract(1usize) + (ai.extract(1usize) - gravity) * ht;
+    let mut vz = vi.extract(2usize) + ai.extract(2usize) * ht;
 
     // XSPH (Monaghan): advect with the velocity-smoothed v-bar. The neighbor sum is
     // folded into the force pass (raw velocities — see `compute_force`); here the
     // precomputed increment is applied, guarded so a stale/zero delta is inert when
     // xsph == 0.
     if xsph > F::new(0.0_f32) {
-        vx = vx + xsph * delta[p];
-        vy = vy + xsph * delta[p + 1];
-        vz = vz + xsph * delta[p + 2];
+        vx = vx + xsph * di.extract(0usize);
+        vy = vy + xsph * di.extract(1usize);
+        vz = vz + xsph * di.extract(2usize);
     }
 
-    let mut x = pos_in[p] + vx * dt;
-    let mut y = pos_in[p + 1] + vy * dt;
-    let mut z = pos_in[p + 2] + vz * dt;
+    let mut x = pi.extract(0usize) + vx * dt;
+    let mut y = pi.extract(1usize) + vy * dt;
+    let mut z = pi.extract(2usize) + vz * dt;
 
     if periodic == 1 {
         // Wrap into [0, domain) on all axes; no walls, no terrain, no friction.
@@ -1489,22 +1522,26 @@ pub(super) fn integrate_half<F: Float + LaunchArg>(
     // pre-step position if a component went non-finite (the velocity guard in
     // `finish_verlet` already zeroes the blast).
     if !(x - x == F::new(0.0_f32)) {
-        x = pos_in[p];
+        x = pi.extract(0usize);
     }
     if !(y - y == F::new(0.0_f32)) {
-        y = pos_in[p + 1];
+        y = pi.extract(1usize);
     }
     if !(z - z == F::new(0.0_f32)) {
-        z = pos_in[p + 2];
+        z = pi.extract(2usize);
     }
-    pos_out[p] = x;
-    pos_out[p + 1] = y;
-    pos_out[p + 2] = z;
-    pos_out[p + 3] = F::new(0.0_f32);
-    vel_half[p] = vx;
-    vel_half[p + 1] = vy;
-    vel_half[p + 2] = vz;
-    vel_half[p + 3] = F::new(0.0_f32);
+    let mut po = Vector::<F, Const<4>>::empty();
+    po.insert(0usize, x);
+    po.insert(1usize, y);
+    po.insert(2usize, z);
+    po.insert(3usize, F::new(0.0_f32));
+    pos_out[i] = po;
+    let mut vh = Vector::<F, Const<4>>::empty();
+    vh.insert(0usize, vx);
+    vh.insert(1usize, vy);
+    vh.insert(2usize, vz);
+    vh.insert(3usize, F::new(0.0_f32));
+    vel_half[i] = vh;
 }
 
 /// `integrate_half` fused with the PREVIOUS substep's `finish_verlet` half-kick. Both
@@ -1521,14 +1558,14 @@ pub(super) fn integrate_half<F: Float + LaunchArg>(
 /// into).
 #[cube(launch_unchecked)]
 pub(super) fn integrate_half_finish<F: Float + LaunchArg>(
-    pos_in: &[F],
-    vel_in: &[F],
-    acc_in: &[F],
-    delta: &[F],
-    pos_out: &mut [F],
-    vel_half: &mut [F],
+    pos_in: &[Vector<F, Const<4>>],
+    vel_in: &[Vector<F, Const<4>>],
+    acc_in: &[Vector<F, Const<4>>],
+    delta: &[Vector<F, Const<4>>],
+    pos_out: &mut [Vector<F, Const<4>>],
+    vel_half: &mut [Vector<F, Const<4>>],
     terrain: &[F],
-    prev_state: &[F],
+    prev_state: &[Vector<F, Const<4>>],
     rho_prev: &mut [F],
     dt: F,
     gravity: F,
@@ -1545,14 +1582,17 @@ pub(super) fn integrate_half_finish<F: Float + LaunchArg>(
     if i >= num {
         terminate!();
     }
-    let p = i * 4;
 
+    let pi = pos_in[i];
+    let vi = vel_in[i];
+    let ai = acc_in[i];
+    let di = delta[i];
     let ht = dt * F::new(0.5_f32);
     // (1) Previous substep's finish: `vel += (acc - g) * dt/2` — the same first add the
     // two-kernel sequence performed at the end of the previous substep.
-    let mut vx = vel_in[p] + acc_in[p] * ht;
-    let mut vy = vel_in[p + 1] + (acc_in[p + 1] - gravity) * ht;
-    let mut vz = vel_in[p + 2] + acc_in[p + 2] * ht;
+    let mut vx = vi.extract(0usize) + ai.extract(0usize) * ht;
+    let mut vy = vi.extract(1usize) + (ai.extract(1usize) - gravity) * ht;
+    let mut vz = vi.extract(2usize) + ai.extract(2usize) * ht;
     // Blast containment (identical to `finish_verlet`): kill NaN, cap |v| at 40 m/s.
     if !(vx - vx == F::new(0.0_f32)) {
         vx = F::new(0.0_f32);
@@ -1572,23 +1612,23 @@ pub(super) fn integrate_half_finish<F: Float + LaunchArg>(
         vz = vz * scale;
     }
     // (2) This substep's half kick: `vel += (acc - g) * dt/2` (the SAME acc).
-    vx = vx + acc_in[p] * ht;
-    vy = vy + (acc_in[p + 1] - gravity) * ht;
-    vz = vz + acc_in[p + 2] * ht;
+    vx = vx + ai.extract(0usize) * ht;
+    vy = vy + (ai.extract(1usize) - gravity) * ht;
+    vz = vz + ai.extract(2usize) * ht;
 
     // XSPH (Monaghan): advect with the velocity-smoothed v-bar. The neighbor sum is
     // folded into the force pass (raw velocities — see `compute_force`); here the
     // precomputed increment is applied, guarded so a stale/zero delta is inert when
     // xsph == 0.
     if xsph > F::new(0.0_f32) {
-        vx = vx + xsph * delta[p];
-        vy = vy + xsph * delta[p + 1];
-        vz = vz + xsph * delta[p + 2];
+        vx = vx + xsph * di.extract(0usize);
+        vy = vy + xsph * di.extract(1usize);
+        vz = vz + xsph * di.extract(2usize);
     }
 
-    let mut x = pos_in[p] + vx * dt;
-    let mut y = pos_in[p + 1] + vy * dt;
-    let mut z = pos_in[p + 2] + vz * dt;
+    let mut x = pi.extract(0usize) + vx * dt;
+    let mut y = pi.extract(1usize) + vy * dt;
+    let mut z = pi.extract(2usize) + vz * dt;
 
     if periodic == 1 {
         // Wrap into [0, domain) on all axes; no walls, no terrain, no friction.
@@ -1720,34 +1760,39 @@ pub(super) fn integrate_half_finish<F: Float + LaunchArg>(
     // pre-step position if a component went non-finite (the velocity guard in
     // `finish_verlet` already zeroes the blast).
     if !(x - x == F::new(0.0_f32)) {
-        x = pos_in[p];
+        x = pi.extract(0usize);
     }
     if !(y - y == F::new(0.0_f32)) {
-        y = pos_in[p + 1];
+        y = pi.extract(1usize);
     }
     if !(z - z == F::new(0.0_f32)) {
-        z = pos_in[p + 2];
+        z = pi.extract(2usize);
     }
-    pos_out[p] = x;
-    pos_out[p + 1] = y;
-    pos_out[p + 2] = z;
-    pos_out[p + 3] = F::new(0.0_f32);
-    vel_half[p] = vx;
-    vel_half[p + 1] = vy;
-    vel_half[p + 2] = vz;
-    vel_half[p + 3] = F::new(0.0_f32);
+    let mut po = Vector::<F, Const<4>>::empty();
+    po.insert(0usize, x);
+    po.insert(1usize, y);
+    po.insert(2usize, z);
+    po.insert(3usize, F::new(0.0_f32));
+    pos_out[i] = po;
+    let mut vh = Vector::<F, Const<4>>::empty();
+    vh.insert(0usize, vx);
+    vh.insert(1usize, vy);
+    vh.insert(2usize, vz);
+    vh.insert(3usize, F::new(0.0_f32));
+    vel_half[i] = vh;
     // delta-SPH staging (the copy `finish_verlet_copy_rho` used to do for the PREVIOUS
     // substep's density; dead when diffusion == 0, where `compute_density` guards its
     // `rho_prev` loads).
-    rho_prev[p] = prev_state[p];
+    let p = i * 4;
+    rho_prev[p] = prev_state[i].extract(0usize);
 }
 
 /// Velocity-Verlet completion: `vel += (acc - g) * dt/2` (in place; each particle only
 /// touches its own slot).
 #[cube(launch_unchecked)]
 pub(super) fn finish_verlet<F: Float + LaunchArg>(
-    vel: &mut [F],
-    acc: &[F],
+    vel: &mut [Vector<F, Const<4>>],
+    acc: &[Vector<F, Const<4>>],
     dt: F,
     gravity: F,
     num: usize,
@@ -1756,11 +1801,12 @@ pub(super) fn finish_verlet<F: Float + LaunchArg>(
     if i >= num {
         terminate!();
     }
-    let p = i * 4;
     let ht = dt * F::new(0.5_f32);
-    let mut vx = vel[p] + acc[p] * ht;
-    let mut vy = vel[p + 1] + (acc[p + 1] - gravity) * ht;
-    let mut vz = vel[p + 2] + acc[p + 2] * ht;
+    let vi = vel[i];
+    let ai = acc[i];
+    let mut vx = vi.extract(0usize) + ai.extract(0usize) * ht;
+    let mut vy = vi.extract(1usize) + (ai.extract(1usize) - gravity) * ht;
+    let mut vz = vi.extract(2usize) + ai.extract(2usize) * ht;
     // Blast containment: a parameter-induced instability can produce absurd or NaN
     // velocities (a NaN poisons every pair sum it enters; a 1e6 m/s particle stays
     // off-map for minutes and keeps the surface/splat streams saturated). Kill NaN
@@ -1784,10 +1830,12 @@ pub(super) fn finish_verlet<F: Float + LaunchArg>(
         vy = vy * scale;
         vz = vz * scale;
     }
-    vel[p] = vx;
-    vel[p + 1] = vy;
-    vel[p + 2] = vz;
-    vel[p + 3] = F::new(0.0_f32);
+    let mut vout = Vector::<F, Const<4>>::empty();
+    vout.insert(0usize, vx);
+    vout.insert(1usize, vy);
+    vout.insert(2usize, vz);
+    vout.insert(3usize, F::new(0.0_f32));
+    vel[i] = vout;
 }
 
 /// [`finish_verlet`] fused with the `rho_prev` copy (the only other consumer of `state`
@@ -1795,9 +1843,9 @@ pub(super) fn finish_verlet<F: Float + LaunchArg>(
 /// both: `v^{n+1}` complete AND the latest density staged for the next pass.
 #[cube(launch_unchecked)]
 pub(super) fn finish_verlet_copy_rho<F: Float + LaunchArg>(
-    vel: &mut [F],
-    acc: &[F],
-    state: &[F],
+    vel: &mut [Vector<F, Const<4>>],
+    acc: &[Vector<F, Const<4>>],
+    state: &[Vector<F, Const<4>>],
     rho_prev: &mut [F],
     dt: F,
     gravity: F,
@@ -1809,9 +1857,11 @@ pub(super) fn finish_verlet_copy_rho<F: Float + LaunchArg>(
     }
     let p = i * 4;
     let ht = dt * F::new(0.5_f32);
-    let mut vx = vel[p] + acc[p] * ht;
-    let mut vy = vel[p + 1] + (acc[p + 1] - gravity) * ht;
-    let mut vz = vel[p + 2] + acc[p + 2] * ht;
+    let vi = vel[i];
+    let ai = acc[i];
+    let mut vx = vi.extract(0usize) + ai.extract(0usize) * ht;
+    let mut vy = vi.extract(1usize) + (ai.extract(1usize) - gravity) * ht;
+    let mut vz = vi.extract(2usize) + ai.extract(2usize) * ht;
     // Blast containment (see `finish_verlet`).
     if !(vx - vx == F::new(0.0_f32)) {
         vx = F::new(0.0_f32);
@@ -1830,11 +1880,13 @@ pub(super) fn finish_verlet_copy_rho<F: Float + LaunchArg>(
         vy = vy * scale;
         vz = vz * scale;
     }
-    vel[p] = vx;
-    vel[p + 1] = vy;
-    vel[p + 2] = vz;
-    vel[p + 3] = F::new(0.0_f32);
-    rho_prev[p] = state[p];
+    let mut vout = Vector::<F, Const<4>>::empty();
+    vout.insert(0usize, vx);
+    vout.insert(1usize, vy);
+    vout.insert(2usize, vz);
+    vout.insert(3usize, F::new(0.0_f32));
+    vel[i] = vout;
+    rho_prev[p] = state[i].extract(0usize);
 }
 
 // ---------------------------------------------------------------------------
@@ -1854,7 +1906,7 @@ pub(super) fn splat_clear<I: Int + LaunchArg>(splat: &mut [I], cells: usize) {
 /// Scatter particles into cells: increment the per-cell counter with an integer atomic.
 #[cube(launch_unchecked)]
 pub(super) fn particle_to_splat<I: Int + LaunchArg, F: Float + LaunchArg>(
-    pos: &[F],
+    pos: &[Vector<F, Const<4>>],
     atomics: &[Atomic<I>],
     domain_size: F,
     cells: F,
@@ -1864,9 +1916,9 @@ pub(super) fn particle_to_splat<I: Int + LaunchArg, F: Float + LaunchArg>(
     if i >= num {
         terminate!();
     }
-    let p = i * 4;
-    let x = pos[p];
-    let z = pos[p + 2];
+    let pv = pos[i];
+    let x = pv.extract(0usize);
+    let z = pv.extract(2usize);
 
     let cx = clamp(
         x / domain_size * cells,
@@ -1927,7 +1979,7 @@ pub(super) fn surface_clear<I: Int + LaunchArg>(
 
 #[cube(launch_unchecked)]
 pub(super) fn particle_to_surface<F: Float + LaunchArg, I: Int + LaunchArg>(
-    pos: &[F],
+    pos: &[Vector<F, Const<4>>],
     maxes: &[Atomic<I>],
     maxes_full: &[Atomic<I>],
     domain_size: F,
@@ -1952,22 +2004,22 @@ pub(super) fn particle_to_surface<F: Float + LaunchArg, I: Int + LaunchArg>(
     if i >= num {
         terminate!();
     }
-    let p = i * 4;
+    let pv = pos[i];
     let x = clamp(
-        pos[p] / domain_size * F::cast_from(cells as f32),
+        pv.extract(0usize) / domain_size * F::cast_from(cells as f32),
         F::new(0.0_f32),
         F::cast_from((cells - 1) as f32),
     );
     let z = clamp(
-        pos[p + 2] / domain_size * F::cast_from(cells as f32),
+        pv.extract(2usize) / domain_size * F::cast_from(cells as f32),
         F::new(0.0_f32),
         F::cast_from((cells - 1) as f32),
     );
     let cell = usize::cast_from(x) + usize::cast_from(z) * cells;
-    let y_phys = pos[p + 1].max(F::new(0.0_f32)).min(max_height);
+    let y_phys = pv.extract(1usize).max(F::new(0.0_f32)).min(max_height);
     let enc = I::cast_from(y_phys * F::new(1000.0_f32));
     maxes[cell].fetch_max(enc);
-    let y_full = pos[p + 1].max(surf_min).min(max_height);
+    let y_full = pv.extract(1usize).max(surf_min).min(max_height);
     let enc_full = I::cast_from((y_full - surf_min) * F::new(1000.0_f32));
     maxes_full[cell].fetch_max(enc_full);
 }
@@ -2148,7 +2200,7 @@ pub(super) fn build_grid(client: &Client, p: &WaterParticles, pos: &Handle) {
             client,
             CubeCount::Static(wgs(p.num), 1, 1),
             CubeDim::new_1d(dim),
-            BufferArg::from_raw_parts(pos.clone(), p.num * 4),
+            BufferArg::from_raw_parts(pos.clone(), p.num),
             BufferArg::from_raw_parts(p.grid_counts.clone(), cells),
             cell_inv,
             p.cells_x,
@@ -2203,7 +2255,7 @@ pub(super) fn build_grid(client: &Client, p: &WaterParticles, pos: &Handle) {
             client,
             CubeCount::Static(wgs(p.num), 1, 1),
             CubeDim::new_1d(dim),
-            BufferArg::from_raw_parts(pos.clone(), p.num * 4),
+            BufferArg::from_raw_parts(pos.clone(), p.num),
             BufferArg::from_raw_parts(p.grid_scan.clone(), cells + 1),
             BufferArg::from_raw_parts(p.grid_counts.clone(), cells),
             BufferArg::from_raw_parts(p.grid_list.clone(), p.num),
@@ -2256,12 +2308,12 @@ pub(super) fn launch_density(
             client,
             CubeCount::Static(p.num.div_ceil(dim as usize) as u32, 1, 1),
             CubeDim::new_1d(dim),
-            BufferArg::from_raw_parts(pos.clone(), p.num * 4),
+            BufferArg::from_raw_parts(pos.clone(), p.num),
             BufferArg::from_raw_parts(p.grid_scan.clone(), cells + 1),
             BufferArg::from_raw_parts(p.grid_list.clone(), p.num),
-            BufferArg::from_raw_parts(state.clone(), p.num * 4),
+            BufferArg::from_raw_parts(state.clone(), p.num),
             BufferArg::from_raw_parts(rho_prev.clone(), p.num * 4),
-            BufferArg::from_raw_parts(p.press_cache.clone(), p.num * 4),
+            BufferArg::from_raw_parts(p.press_cache.clone(), p.num),
             BufferArg::from_raw_parts(p.terrain.clone(), p.terrain_x * p.terrain_y),
             p.terrain_x,
             p.terrain_y,
@@ -2283,7 +2335,7 @@ pub(super) fn launch_density(
             neighbor as u32,
             boundary as u32,
             correction as u32,
-            BufferArg::from_raw_parts(p.surface_tension.clone(), p.cells * p.cells * 4),
+            BufferArg::from_raw_parts(p.surface_tension.clone(), p.cells * p.cells),
             cohesion_gate,
             p.cells,
         );
@@ -2313,13 +2365,13 @@ pub(super) fn launch_force(
             client,
             CubeCount::Static(p.num.div_ceil(dim as usize) as u32, 1, 1),
             CubeDim::new_1d(dim),
-            BufferArg::from_raw_parts(pos.clone(), p.num * 4),
-            BufferArg::from_raw_parts(vel.clone(), p.num * 4),
-            BufferArg::from_raw_parts(p.press_cache.clone(), p.num * 4),
+            BufferArg::from_raw_parts(pos.clone(), p.num),
+            BufferArg::from_raw_parts(vel.clone(), p.num),
+            BufferArg::from_raw_parts(p.press_cache.clone(), p.num),
             BufferArg::from_raw_parts(p.grid_scan.clone(), cells + 1),
             BufferArg::from_raw_parts(p.grid_list.clone(), p.num),
-            BufferArg::from_raw_parts(acc.clone(), p.num * 4),
-            BufferArg::from_raw_parts(p.xsph_delta.clone(), p.num * 4),
+            BufferArg::from_raw_parts(acc.clone(), p.num),
+            BufferArg::from_raw_parts(p.xsph_delta.clone(), p.num),
             h,
             h2,
             sigma,
@@ -2336,7 +2388,7 @@ pub(super) fn launch_force(
             p.num,
             neighbor as u32,
             boundary as u32,
-            BufferArg::from_raw_parts(p.surface_tension.clone(), p.cells * p.cells * 4),
+            BufferArg::from_raw_parts(p.surface_tension.clone(), p.cells * p.cells),
             tension,
             cohesion_gate,
             p.cells,
@@ -2392,12 +2444,12 @@ pub(super) fn sph_substep(
             client,
             CubeCount::Static(p.num.div_ceil(dim as usize) as u32, 1, 1),
             CubeDim::new_1d(dim),
-            BufferArg::from_raw_parts(pos_in.clone(), p.num * 4),
-            BufferArg::from_raw_parts(vel_in.clone(), p.num * 4),
-            BufferArg::from_raw_parts(acc_scratch.clone(), p.num * 4),
-            BufferArg::from_raw_parts(p.xsph_delta.clone(), p.num * 4),
-            BufferArg::from_raw_parts(pos_out.clone(), p.num * 4),
-            BufferArg::from_raw_parts(vel_out.clone(), p.num * 4),
+            BufferArg::from_raw_parts(pos_in.clone(), p.num),
+            BufferArg::from_raw_parts(vel_in.clone(), p.num),
+            BufferArg::from_raw_parts(acc_scratch.clone(), p.num),
+            BufferArg::from_raw_parts(p.xsph_delta.clone(), p.num),
+            BufferArg::from_raw_parts(pos_out.clone(), p.num),
+            BufferArg::from_raw_parts(vel_out.clone(), p.num),
             BufferArg::from_raw_parts(p.terrain.clone(), p.terrain_x * p.terrain_y),
             dt,
             gravity,
@@ -2433,8 +2485,8 @@ pub(super) fn sph_substep(
             client,
             CubeCount::Static(p.num.div_ceil(dim as usize) as u32, 1, 1),
             CubeDim::new_1d(dim),
-            BufferArg::from_raw_parts(vel_out.clone(), p.num * 4),
-            BufferArg::from_raw_parts(acc_scratch.clone(), p.num * 4),
+            BufferArg::from_raw_parts(vel_out.clone(), p.num),
+            BufferArg::from_raw_parts(acc_scratch.clone(), p.num),
             dt,
             gravity,
             p.num,
@@ -2444,7 +2496,7 @@ pub(super) fn sph_substep(
             client,
             CubeCount::Static(p.num.div_ceil(dim as usize) as u32, 1, 1),
             CubeDim::new_1d(dim),
-            BufferArg::from_raw_parts(state_scratch.clone(), p.num * 4),
+            BufferArg::from_raw_parts(state_scratch.clone(), p.num),
             BufferArg::from_raw_parts(rho_prev.clone(), p.num * 4),
             p.num,
         );
@@ -2552,12 +2604,12 @@ pub(super) fn sph_tick(
                     client,
                     CubeCount::Static(wgs, 1, 1),
                     CubeDim::new_1d(dim),
-                    BufferArg::from_raw_parts(pos_in.clone(), num * 4),
-                    BufferArg::from_raw_parts(vel_in.clone(), num * 4),
-                    BufferArg::from_raw_parts(acc_use.clone(), num * 4),
-                    BufferArg::from_raw_parts(p.xsph_delta.clone(), num * 4),
-                    BufferArg::from_raw_parts(pos_out.clone(), num * 4),
-                    BufferArg::from_raw_parts(vel_out.clone(), num * 4),
+                    BufferArg::from_raw_parts(pos_in.clone(), num),
+                    BufferArg::from_raw_parts(vel_in.clone(), num),
+                    BufferArg::from_raw_parts(acc_use.clone(), num),
+                    BufferArg::from_raw_parts(p.xsph_delta.clone(), num),
+                    BufferArg::from_raw_parts(pos_out.clone(), num),
+                    BufferArg::from_raw_parts(vel_out.clone(), num),
                     BufferArg::from_raw_parts(p.terrain.clone(), p.terrain_x * p.terrain_y),
                     dt,
                     gravity,
@@ -2575,14 +2627,14 @@ pub(super) fn sph_tick(
                     client,
                     CubeCount::Static(wgs, 1, 1),
                     CubeDim::new_1d(dim),
-                    BufferArg::from_raw_parts(pos_in.clone(), num * 4),
-                    BufferArg::from_raw_parts(vel_in.clone(), num * 4),
-                    BufferArg::from_raw_parts(acc_use.clone(), num * 4),
-                    BufferArg::from_raw_parts(p.xsph_delta.clone(), num * 4),
-                    BufferArg::from_raw_parts(pos_out.clone(), num * 4),
-                    BufferArg::from_raw_parts(vel_out.clone(), num * 4),
+                    BufferArg::from_raw_parts(pos_in.clone(), num),
+                    BufferArg::from_raw_parts(vel_in.clone(), num),
+                    BufferArg::from_raw_parts(acc_use.clone(), num),
+                    BufferArg::from_raw_parts(p.xsph_delta.clone(), num),
+                    BufferArg::from_raw_parts(pos_out.clone(), num),
+                    BufferArg::from_raw_parts(vel_out.clone(), num),
                     BufferArg::from_raw_parts(p.terrain.clone(), p.terrain_x * p.terrain_y),
-                    BufferArg::from_raw_parts(state_prev.clone(), num * 4),
+                    BufferArg::from_raw_parts(state_prev.clone(), num),
                     BufferArg::from_raw_parts(p.rho_prev.clone(), num * 4),
                     dt,
                     gravity,
@@ -2615,9 +2667,9 @@ pub(super) fn sph_tick(
                     client,
                     CubeCount::Static(wgs, 1, 1),
                     CubeDim::new_1d(dim),
-                    BufferArg::from_raw_parts(vel_out.clone(), num * 4),
-                    BufferArg::from_raw_parts(acc.clone(), num * 4),
-                    BufferArg::from_raw_parts(state.clone(), num * 4),
+                    BufferArg::from_raw_parts(vel_out.clone(), num),
+                    BufferArg::from_raw_parts(acc.clone(), num),
+                    BufferArg::from_raw_parts(state.clone(), num),
                     BufferArg::from_raw_parts(p.rho_prev.clone(), num * 4),
                     dt,
                     gravity,
@@ -2628,8 +2680,8 @@ pub(super) fn sph_tick(
                     client,
                     CubeCount::Static(wgs, 1, 1),
                     CubeDim::new_1d(dim),
-                    BufferArg::from_raw_parts(vel_out.clone(), num * 4),
-                    BufferArg::from_raw_parts(acc.clone(), num * 4),
+                    BufferArg::from_raw_parts(vel_out.clone(), num),
+                    BufferArg::from_raw_parts(acc.clone(), num),
                     dt,
                     gravity,
                     num,
@@ -2791,7 +2843,7 @@ pub fn setup_water(
                 CubeDim::new_1d(dim),
                 BufferArg::from_raw_parts(surface_max.clone(), splat_cells * splat_cells),
                 BufferArg::from_raw_parts(
-                    surface_tension.clone(), splat_cells * splat_cells * 4,
+                    surface_tension.clone(), splat_cells * splat_cells,
                 ),
                 crate::domain::SIZE_F32.x / splat_cells as f32,
                 splat_cells,
@@ -3003,7 +3055,7 @@ pub fn run_water(
                 client,
                 CubeCount::Static(p.num.div_ceil(dim as usize) as u32, 1, 1),
                 CubeDim::new_1d(dim),
-                BufferArg::from_raw_parts(cur_pos.clone(), p.num * 4),
+                BufferArg::from_raw_parts(cur_pos.clone(), p.num),
                 BufferArg::from_raw_parts(p.splat_counts.clone(), p.cells * p.cells),
                 crate::domain::SIZE_F32.x,
                 p.cells as f32,
@@ -3058,7 +3110,7 @@ pub fn run_water(
             client,
             CubeCount::Static(p.num.div_ceil(dim as usize) as u32, 1, 1),
             CubeDim::new_1d(dim),
-            BufferArg::from_raw_parts(cur_pos.clone(), p.num * 4),
+            BufferArg::from_raw_parts(cur_pos.clone(), p.num),
             BufferArg::from_raw_parts(p.surface_max.clone(), p.cells * p.cells),
             BufferArg::from_raw_parts(p.surface_max_full.clone(), p.cells * p.cells),
             crate::domain::SIZE_F32.x,
@@ -3083,7 +3135,7 @@ pub fn run_water(
             CubeCount::Static(cells_sq.div_ceil(dim as usize) as u32, 1, 1),
             CubeDim::new_1d(dim),
             BufferArg::from_raw_parts(p.surface_max.clone(), p.cells * p.cells),
-            BufferArg::from_raw_parts(p.surface_tension.clone(), p.cells * p.cells * 4),
+            BufferArg::from_raw_parts(p.surface_tension.clone(), p.cells * p.cells),
             crate::domain::SIZE_F32.x / p.cells as f32,
             p.cells,
         );

@@ -306,7 +306,7 @@
                 splat: self.grid_scan.clone(),
                 surface_max: self.grid_scan.clone(),
                 surface: self.grid_scan.clone(),
-                surface_tension: self.grid_scan.clone(),
+                surface_tension: self.client.empty(4 * core::mem::size_of::<f32>()),
                 surface_max_full: self.grid_scan.clone(),
                 surface_dil: self.grid_scan.clone(),
                 cells: 1,
@@ -382,13 +382,13 @@
                     &rig.client,
                     CubeCount::Static(1, 1, 1),
                     CubeDim::new_1d(dim),
-                    BufferArg::from_raw_parts(pi.clone(), 4),
-                    BufferArg::from_raw_parts(vi.clone(), 4),
-                    BufferArg::from_raw_parts(rig.acc.clone(), 4),
+                    BufferArg::from_raw_parts(pi.clone(), 1),
+                    BufferArg::from_raw_parts(vi.clone(), 1),
+                    BufferArg::from_raw_parts(rig.acc.clone(), 1),
                     // delta placeholder: xsph = 0 below, so the guard skips it entirely.
-                    BufferArg::from_raw_parts(rig.acc.clone(), 4),
-                    BufferArg::from_raw_parts(po.clone(), 4),
-                    BufferArg::from_raw_parts(vo.clone(), 4),
+                    BufferArg::from_raw_parts(rig.acc.clone(), 1),
+                    BufferArg::from_raw_parts(po.clone(), 1),
+                    BufferArg::from_raw_parts(vo.clone(), 1),
                     BufferArg::from_raw_parts(rig.terrain.clone(), 64),
                     dt,
                     GRAVITY,
@@ -405,8 +405,8 @@
                     &rig.client,
                     CubeCount::Static(1, 1, 1),
                     CubeDim::new_1d(dim),
-                    BufferArg::from_raw_parts(vo.clone(), 4),
-                    BufferArg::from_raw_parts(rig.acc.clone(), 4),
+                    BufferArg::from_raw_parts(vo.clone(), 1),
+                    BufferArg::from_raw_parts(rig.acc.clone(), 1),
                     dt,
                     GRAVITY,
                     1,
@@ -1275,7 +1275,7 @@
             splat: alloc(1),
             surface_max: alloc_u(1),
             surface: alloc(1),
-            surface_tension: alloc(1),
+            surface_tension: alloc(4),
             surface_max_full: alloc(1),
             surface_dil: alloc(1),
             cells: 1,
@@ -1441,7 +1441,7 @@
             splat: alloc(1),
             surface_max: alloc_u(1),
             surface: alloc(1),
-            surface_tension: alloc(1),
+            surface_tension: alloc(4),
             surface_max_full: alloc(1),
             surface_dil: alloc(1),
             cells: 1,
@@ -1681,7 +1681,7 @@
                             &client,
                             CubeCount::Static(p.num.div_ceil(LAUNCH_DIM as usize) as u32, 1, 1),
                             CubeDim::new_1d(LAUNCH_DIM),
-                            BufferArg::from_raw_parts(pb.clone(), p.num * 4),
+                            BufferArg::from_raw_parts(pb.clone(), p.num),
                             BufferArg::from_raw_parts(p.surface_max.clone(), cells_sq),
                             BufferArg::from_raw_parts(p.surface_max_full.clone(), cells_sq),
                             crate::domain::SIZE_F32.x,
@@ -1695,7 +1695,7 @@
                             CubeCount::Static(cells_sq.div_ceil(LAUNCH_DIM as usize) as u32, 1, 1),
                             CubeDim::new_1d(LAUNCH_DIM),
                             BufferArg::from_raw_parts(p.surface_max.clone(), cells_sq),
-                            BufferArg::from_raw_parts(p.surface_tension.clone(), cells_sq * 4),
+                            BufferArg::from_raw_parts(p.surface_tension.clone(), cells_sq),
                             crate::domain::SIZE_F32.x / 256.0,
                             256,
                         );
@@ -1978,7 +1978,7 @@
                         &client,
                         CubeCount::Static(p.num.div_ceil(LAUNCH_DIM as usize) as u32, 1, 1),
                         CubeDim::new_1d(LAUNCH_DIM),
-                        BufferArg::from_raw_parts(pb.clone(), p.num * 4),
+                        BufferArg::from_raw_parts(pb.clone(), p.num),
                         BufferArg::from_raw_parts(p.surface_max.clone(), cells_sq),
                         BufferArg::from_raw_parts(p.surface_max_full.clone(), cells_sq),
                         crate::domain::SIZE_F32.x,
@@ -1992,7 +1992,7 @@
                         CubeCount::Static(cells_sq.div_ceil(LAUNCH_DIM as usize) as u32, 1, 1),
                         CubeDim::new_1d(LAUNCH_DIM),
                         BufferArg::from_raw_parts(p.surface_max.clone(), cells_sq),
-                        BufferArg::from_raw_parts(p.surface_tension.clone(), cells_sq * 4),
+                        BufferArg::from_raw_parts(p.surface_tension.clone(), cells_sq),
                         crate::domain::SIZE_F32.x / 256.0,
                         256,
                     );
@@ -2246,7 +2246,7 @@
                 splat: alloc(1),
                 surface_max: alloc_u(1),
                 surface: alloc(1),
-                surface_tension: alloc(1),
+                surface_tension: alloc(4),
                 surface_max_full: alloc(1),
                 surface_dil: alloc(1),
                 cells: 1,
@@ -2490,7 +2490,7 @@
                 );
                 grid_count::launch_unchecked::<f32, u32>(
                     &client, CubeCount::Static(wgs(num), 1, 1), CubeDim::new_1d(dim),
-                    BufferArg::from_raw_parts(pos_h.clone(), num * 4),
+                    BufferArg::from_raw_parts(pos_h.clone(), num),
                     BufferArg::from_raw_parts(counts_h.clone(), cells),
                     cell_inv, cells_x, cells_y, cells_z, num,
                 );
@@ -2514,7 +2514,7 @@
                 );
                 grid_scatter::launch_unchecked::<f32, u32>(
                     &client, CubeCount::Static(wgs(num), 1, 1), CubeDim::new_1d(dim),
-                    BufferArg::from_raw_parts(pos_h.clone(), num * 4),
+                    BufferArg::from_raw_parts(pos_h.clone(), num),
                     BufferArg::from_raw_parts(scan_h.clone(), cells + 1),
                     BufferArg::from_raw_parts(counts_h.clone(), cells),
                     BufferArg::from_raw_parts(list_h.clone(), num),
@@ -2522,52 +2522,52 @@
                 );
                 compute_density::launch_unchecked::<f32, u32>(
                     &client, CubeCount::Static(wgs(num), 1, 1), CubeDim::new_1d(dim),
-                    BufferArg::from_raw_parts(pos_h.clone(), num * 4),
+                    BufferArg::from_raw_parts(pos_h.clone(), num),
                     BufferArg::from_raw_parts(scan_h.clone(), cells + 1),
                     BufferArg::from_raw_parts(list_h.clone(), num),
-                    BufferArg::from_raw_parts(state_h.clone(), num * 4),
+                    BufferArg::from_raw_parts(state_h.clone(), num),
                     BufferArg::from_raw_parts(rho_prev_h.clone(), num * 4),
-                    BufferArg::from_raw_parts(cache_h.clone(), num * 4),
+                    BufferArg::from_raw_parts(cache_h.clone(), num),
                     BufferArg::from_raw_parts(terr_h.clone(), tx * ty),
                     tx, ty, h, h2, sigma, mass, diffusion, rho0, rho_min_frac, b, gamma,
                     cell_inv, domain, cells_x, cells_y, cells_z, num,
                     neighbor as u32, boundary as u32, correction as u32,
-                    BufferArg::from_raw_parts(surf_h.clone(), cells_sq * 4),
+                    BufferArg::from_raw_parts(surf_h.clone(), cells_sq),
                     0.0_f32,
                     splat_cells,
                 );
                 compute_force::launch_unchecked::<f32, u32>(
                     &client, CubeCount::Static(wgs(num), 1, 1), CubeDim::new_1d(dim),
-                    BufferArg::from_raw_parts(pos_h.clone(), num * 4),
-                    BufferArg::from_raw_parts(vel_h.clone(), num * 4),
-                    BufferArg::from_raw_parts(cache_h.clone(), num * 4),
+                    BufferArg::from_raw_parts(pos_h.clone(), num),
+                    BufferArg::from_raw_parts(vel_h.clone(), num),
+                    BufferArg::from_raw_parts(cache_h.clone(), num),
                     BufferArg::from_raw_parts(scan_h.clone(), cells + 1),
                     BufferArg::from_raw_parts(list_h.clone(), num),
-                    BufferArg::from_raw_parts(acc_h.clone(), num * 4),
-                    BufferArg::from_raw_parts(delta_h.clone(), num * 4),
+                    BufferArg::from_raw_parts(acc_h.clone(), num),
+                    BufferArg::from_raw_parts(delta_h.clone(), num),
                     h, h2, sigma, mass, alpha, speed_of_sound, xsph, 0.0, cell_inv, domain,
                     cells_x, cells_y, cells_z, num, neighbor as u32, boundary as u32,
-                    BufferArg::from_raw_parts(surf_h.clone(), cells_sq * 4),
+                    BufferArg::from_raw_parts(surf_h.clone(), cells_sq),
                     0.0_f32,
                     0.0_f32,
                     splat_cells,
                 );
                 integrate_half::launch_unchecked::<f32>(
                     &client, CubeCount::Static(wgs(num), 1, 1), CubeDim::new_1d(dim),
-                    BufferArg::from_raw_parts(pos_h.clone(), num * 4),
-                    BufferArg::from_raw_parts(vel_h.clone(), num * 4),
-                    BufferArg::from_raw_parts(acc_h.clone(), num * 4),
-                    BufferArg::from_raw_parts(delta_h.clone(), num * 4),
-                    BufferArg::from_raw_parts(p.pos_b.clone(), num * 4),
-                    BufferArg::from_raw_parts(p.vel_b.clone(), num * 4),
+                    BufferArg::from_raw_parts(pos_h.clone(), num),
+                    BufferArg::from_raw_parts(vel_h.clone(), num),
+                    BufferArg::from_raw_parts(acc_h.clone(), num),
+                    BufferArg::from_raw_parts(delta_h.clone(), num),
+                    BufferArg::from_raw_parts(p.pos_b.clone(), num),
+                    BufferArg::from_raw_parts(p.vel_b.clone(), num),
                     BufferArg::from_raw_parts(terr_h.clone(), tx * ty),
                     dt, gravity, domain, friction, xsph, h, tx, ty, num,
                     boundary as u32,
                 );
                 finish_verlet::launch_unchecked::<f32>(
                     &client, CubeCount::Static(wgs(num), 1, 1), CubeDim::new_1d(dim),
-                    BufferArg::from_raw_parts(p.vel_b.clone(), num * 4),
-                    BufferArg::from_raw_parts(acc_h.clone(), num * 4),
+                    BufferArg::from_raw_parts(p.vel_b.clone(), num),
+                    BufferArg::from_raw_parts(acc_h.clone(), num),
                     dt, gravity, num,
                 );
                 splat_clear::launch_unchecked::<u32>(
@@ -2576,7 +2576,7 @@
                 );
                 particle_to_splat::launch_unchecked::<u32, f32>(
                     &client, CubeCount::Static(wgs(num), 1, 1), CubeDim::new_1d(dim),
-                    BufferArg::from_raw_parts(pos_h.clone(), num * 4),
+                    BufferArg::from_raw_parts(pos_h.clone(), num),
                     BufferArg::from_raw_parts(splat_counts_h.clone(), cells_sq),
                     crate::domain::SIZE_F32.x, splat_cells as f32, num,
                 );
@@ -2587,7 +2587,7 @@
                 );
                 particle_to_surface::launch_unchecked::<f32, u32>(
                     &client, CubeCount::Static(wgs(num), 1, 1), CubeDim::new_1d(dim),
-                    BufferArg::from_raw_parts(pos_h.clone(), num * 4),
+                    BufferArg::from_raw_parts(pos_h.clone(), num),
                     BufferArg::from_raw_parts(surf_max_h.clone(), cells_sq),
                     BufferArg::from_raw_parts(surf_max_full_h.clone(), cells_sq),
                     crate::domain::SIZE_F32.x, splat_cells, num,
@@ -2606,7 +2606,7 @@
             let t_c = bench(&client, ITERS, |c| unsafe {
                 grid_count::launch_unchecked::<f32, u32>(
                     c, CubeCount::Static(wgs(num), 1, 1), CubeDim::new_1d(dim),
-                    BufferArg::from_raw_parts(pos_h.clone(), num * 4),
+                    BufferArg::from_raw_parts(pos_h.clone(), num),
                     BufferArg::from_raw_parts(counts_h.clone(), cells),
                     cell_inv, cells_x, cells_y, cells_z, num,
                 );
@@ -2638,7 +2638,7 @@
             let t_sc = bench(&client, ITERS, |c| unsafe {
                 grid_scatter::launch_unchecked::<f32, u32>(
                     c, CubeCount::Static(wgs(num), 1, 1), CubeDim::new_1d(dim),
-                    BufferArg::from_raw_parts(pos_h.clone(), num * 4),
+                    BufferArg::from_raw_parts(pos_h.clone(), num),
                     BufferArg::from_raw_parts(scan_h.clone(), cells + 1),
                     BufferArg::from_raw_parts(counts_h.clone(), cells),
                     BufferArg::from_raw_parts(list_h.clone(), num),
@@ -2648,17 +2648,17 @@
             let t_d = bench(&client, ITERS, |c| unsafe {
                 compute_density::launch_unchecked::<f32, u32>(
                     c, CubeCount::Static(wgs(num), 1, 1), CubeDim::new_1d(dim),
-                    BufferArg::from_raw_parts(pos_h.clone(), num * 4),
+                    BufferArg::from_raw_parts(pos_h.clone(), num),
                     BufferArg::from_raw_parts(scan_h.clone(), cells + 1),
                     BufferArg::from_raw_parts(list_h.clone(), num),
-                    BufferArg::from_raw_parts(state_h.clone(), num * 4),
+                    BufferArg::from_raw_parts(state_h.clone(), num),
                     BufferArg::from_raw_parts(rho_prev_h.clone(), num * 4),
-                    BufferArg::from_raw_parts(cache_h.clone(), num * 4),
+                    BufferArg::from_raw_parts(cache_h.clone(), num),
                     BufferArg::from_raw_parts(terr_h.clone(), tx * ty),
                     tx, ty, h, h2, sigma, mass, diffusion, rho0, rho_min_frac, b, gamma,
                     cell_inv, domain, cells_x, cells_y, cells_z, num,
                     neighbor as u32, boundary as u32, correction as u32,
-                    BufferArg::from_raw_parts(surf_h.clone(), cells_sq * 4),
+                    BufferArg::from_raw_parts(surf_h.clone(), cells_sq),
                     0.0_f32,
                     splat_cells,
                 );
@@ -2666,16 +2666,16 @@
             let t_f = bench(&client, ITERS, |c| unsafe {
                 compute_force::launch_unchecked::<f32, u32>(
                     c, CubeCount::Static(wgs(num), 1, 1), CubeDim::new_1d(dim),
-                    BufferArg::from_raw_parts(pos_h.clone(), num * 4),
-                    BufferArg::from_raw_parts(vel_h.clone(), num * 4),
-                    BufferArg::from_raw_parts(cache_h.clone(), num * 4),
+                    BufferArg::from_raw_parts(pos_h.clone(), num),
+                    BufferArg::from_raw_parts(vel_h.clone(), num),
+                    BufferArg::from_raw_parts(cache_h.clone(), num),
                     BufferArg::from_raw_parts(scan_h.clone(), cells + 1),
                     BufferArg::from_raw_parts(list_h.clone(), num),
-                    BufferArg::from_raw_parts(acc_h.clone(), num * 4),
-                    BufferArg::from_raw_parts(delta_h.clone(), num * 4),
+                    BufferArg::from_raw_parts(acc_h.clone(), num),
+                    BufferArg::from_raw_parts(delta_h.clone(), num),
                     h, h2, sigma, mass, alpha, speed_of_sound, xsph, 0.0, cell_inv, domain,
                     cells_x, cells_y, cells_z, num, neighbor as u32, boundary as u32,
-                    BufferArg::from_raw_parts(surf_h.clone(), cells_sq * 4),
+                    BufferArg::from_raw_parts(surf_h.clone(), cells_sq),
                     0.0_f32,
                     0.0_f32,
                     splat_cells,
@@ -2684,12 +2684,12 @@
             let t_i = bench(&client, ITERS, |c| unsafe {
                 integrate_half::launch_unchecked::<f32>(
                     c, CubeCount::Static(wgs(num), 1, 1), CubeDim::new_1d(dim),
-                    BufferArg::from_raw_parts(pos_h.clone(), num * 4),
-                    BufferArg::from_raw_parts(vel_h.clone(), num * 4),
-                    BufferArg::from_raw_parts(acc_h.clone(), num * 4),
-                    BufferArg::from_raw_parts(delta_h.clone(), num * 4),
-                    BufferArg::from_raw_parts(p.pos_b.clone(), num * 4),
-                    BufferArg::from_raw_parts(p.vel_b.clone(), num * 4),
+                    BufferArg::from_raw_parts(pos_h.clone(), num),
+                    BufferArg::from_raw_parts(vel_h.clone(), num),
+                    BufferArg::from_raw_parts(acc_h.clone(), num),
+                    BufferArg::from_raw_parts(delta_h.clone(), num),
+                    BufferArg::from_raw_parts(p.pos_b.clone(), num),
+                    BufferArg::from_raw_parts(p.vel_b.clone(), num),
                     BufferArg::from_raw_parts(terr_h.clone(), tx * ty),
                     dt, gravity, domain, friction, xsph, h, tx, ty, num,
                     boundary as u32,
@@ -2698,8 +2698,8 @@
             let t_fin = bench(&client, ITERS, |c| unsafe {
                 finish_verlet::launch_unchecked::<f32>(
                     c, CubeCount::Static(wgs(num), 1, 1), CubeDim::new_1d(dim),
-                    BufferArg::from_raw_parts(p.vel_b.clone(), num * 4),
-                    BufferArg::from_raw_parts(acc_h.clone(), num * 4),
+                    BufferArg::from_raw_parts(p.vel_b.clone(), num),
+                    BufferArg::from_raw_parts(acc_h.clone(), num),
                     dt, gravity, num,
                 );
             });
@@ -2709,9 +2709,9 @@
             let t_fc = bench(&client, ITERS, |c| unsafe {
                 finish_verlet_copy_rho::launch_unchecked::<f32>(
                     c, CubeCount::Static(wgs(num), 1, 1), CubeDim::new_1d(dim),
-                    BufferArg::from_raw_parts(p.vel_b.clone(), num * 4),
-                    BufferArg::from_raw_parts(acc_h.clone(), num * 4),
-                    BufferArg::from_raw_parts(state_h.clone(), num * 4),
+                    BufferArg::from_raw_parts(p.vel_b.clone(), num),
+                    BufferArg::from_raw_parts(acc_h.clone(), num),
+                    BufferArg::from_raw_parts(state_h.clone(), num),
                     BufferArg::from_raw_parts(rho_prev_h.clone(), num * 4),
                     dt, gravity, num,
                 );
@@ -2723,7 +2723,7 @@
                 );
                 particle_to_splat::launch_unchecked::<u32, f32>(
                     c, CubeCount::Static(wgs(num), 1, 1), CubeDim::new_1d(dim),
-                    BufferArg::from_raw_parts(pos_h.clone(), num * 4),
+                    BufferArg::from_raw_parts(pos_h.clone(), num),
                     BufferArg::from_raw_parts(splat_counts_h.clone(), cells_sq),
                     crate::domain::SIZE_F32.x, splat_cells as f32, num,
                 );
@@ -2740,7 +2740,7 @@
                 );
                 particle_to_surface::launch_unchecked::<f32, u32>(
                     c, CubeCount::Static(wgs(num), 1, 1), CubeDim::new_1d(dim),
-                    BufferArg::from_raw_parts(pos_h.clone(), num * 4),
+                    BufferArg::from_raw_parts(pos_h.clone(), num),
                     BufferArg::from_raw_parts(surf_max_h.clone(), cells_sq),
                     BufferArg::from_raw_parts(surf_max_full_h.clone(), cells_sq),
                     crate::domain::SIZE_F32.x, splat_cells, num,
@@ -2774,7 +2774,7 @@
                     );
                     particle_to_splat::launch_unchecked::<u32, f32>(
                         c, CubeCount::Static(wgs(num), 1, 1), CubeDim::new_1d(dim),
-                        BufferArg::from_raw_parts(cur.clone(), num * 4),
+                        BufferArg::from_raw_parts(cur.clone(), num),
                         BufferArg::from_raw_parts(splat_counts_h.clone(), cells_sq),
                         crate::domain::SIZE_F32.x, splat_cells as f32, num,
                     );
@@ -2785,7 +2785,7 @@
                     );
                     particle_to_surface::launch_unchecked::<f32, u32>(
                         c, CubeCount::Static(wgs(num), 1, 1), CubeDim::new_1d(dim),
-                        BufferArg::from_raw_parts(cur.clone(), num * 4),
+                        BufferArg::from_raw_parts(cur.clone(), num),
                         BufferArg::from_raw_parts(surf_max_h.clone(), cells_sq),
                         BufferArg::from_raw_parts(surf_max_full_h.clone(), cells_sq),
                         crate::domain::SIZE_F32.x, splat_cells, num,
@@ -2795,7 +2795,7 @@
                     surface_curvature::launch_unchecked::<f32, u32>(
                         c, CubeCount::Static(wgs(cells_sq), 1, 1), CubeDim::new_1d(dim),
                         BufferArg::from_raw_parts(surf_max_h.clone(), cells_sq),
-                        BufferArg::from_raw_parts(p.surface_tension.clone(), cells_sq * 4),
+                        BufferArg::from_raw_parts(p.surface_tension.clone(), cells_sq),
                         crate::domain::SIZE_F32.x / splat_cells as f32, splat_cells,
                     );
                 }
@@ -2918,7 +2918,7 @@
                 splat: alloc(1),
                 surface_max: alloc_u(1),
                 surface: alloc(1),
-                surface_tension: alloc(1),
+                surface_tension: alloc(4),
                 surface_max_full: alloc(1),
                 surface_dil: alloc(1),
                 cells: 1,
@@ -3163,17 +3163,17 @@
                 client,
                 CubeCount::Static(1, 1, 1),
                 CubeDim::new_1d(LAUNCH_DIM),
-                BufferArg::from_raw_parts(pos_h.clone(), num * 4),
+                BufferArg::from_raw_parts(pos_h.clone(), num),
                 BufferArg::from_raw_parts(alloc_u(2), 2),
                 BufferArg::from_raw_parts(alloc_u(1), 1),
-                BufferArg::from_raw_parts(state_h.clone(), num * 4),
+                BufferArg::from_raw_parts(state_h.clone(), num),
                 BufferArg::from_raw_parts(rho_h.clone(), num * 4),
-                BufferArg::from_raw_parts(cache_h.clone(), num * 4),
+                BufferArg::from_raw_parts(cache_h.clone(), num),
                 BufferArg::from_raw_parts(terr_h.clone(), gx * gx),
                 gx, gx, h, h2, sigma, mass, 0.0, rho0, 1.0, b, gamma,
                 1.0 / (2.0 * h), 64.0, 1, 1, 1, num,
                 0, 0, 1,
-                BufferArg::from_raw_parts(alloc(4), 4),
+                BufferArg::from_raw_parts(alloc(4), 1),
                 0.0_f32,
                 1,
             );
@@ -3184,16 +3184,16 @@
                 client,
                 CubeCount::Static(1, 1, 1),
                 CubeDim::new_1d(LAUNCH_DIM),
-                BufferArg::from_raw_parts(pos_h.clone(), num * 4),
-                BufferArg::from_raw_parts(vel_h.clone(), num * 4),
-                BufferArg::from_raw_parts(cache_h.clone(), num * 4),
+                BufferArg::from_raw_parts(pos_h.clone(), num),
+                BufferArg::from_raw_parts(vel_h.clone(), num),
+                BufferArg::from_raw_parts(cache_h.clone(), num),
                 BufferArg::from_raw_parts(alloc_u(2), 2),
                 BufferArg::from_raw_parts(alloc_u(1), 1),
-                BufferArg::from_raw_parts(acc_new.clone(), num * 4),
-                BufferArg::from_raw_parts(alloc(4), 4),
+                BufferArg::from_raw_parts(acc_new.clone(), num),
+                BufferArg::from_raw_parts(alloc(4), 1),
                 h, h2, sigma, mass, alpha, 40.0, 0.0, 0.0, 1.0 / (2.0 * h), 64.0,
                 1, 1, 1, num, 0, 0,
-                BufferArg::from_raw_parts(alloc(4), 4),
+                BufferArg::from_raw_parts(alloc(4), 1),
                 0.0_f32,
                 0.0_f32,
                 1,
@@ -3202,12 +3202,12 @@
                 client,
                 CubeCount::Static(1, 1, 1),
                 CubeDim::new_1d(LAUNCH_DIM),
-                BufferArg::from_raw_parts(pos_h.clone(), num * 4),
-                BufferArg::from_raw_parts(vel_h.clone(), num * 4),
-                BufferArg::from_raw_parts(state_h.clone(), num * 4),
+                BufferArg::from_raw_parts(pos_h.clone(), num),
+                BufferArg::from_raw_parts(vel_h.clone(), num),
+                BufferArg::from_raw_parts(state_h.clone(), num),
                 BufferArg::from_raw_parts(alloc_u(2), 2),
                 BufferArg::from_raw_parts(alloc_u(1), 1),
-                BufferArg::from_raw_parts(acc_old.clone(), num * 4),
+                BufferArg::from_raw_parts(acc_old.clone(), num),
                 h, h2, sigma, mass, alpha, 40.0, 1, 1, 1, num,
             );
         }
