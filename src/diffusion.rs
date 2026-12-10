@@ -74,8 +74,8 @@ impl DiffusionGpu {
         Self {
             input: client.empty(num_elem * core::mem::size_of::<f32>()),
             output: client.empty(num_elem * core::mem::size_of::<f32>()),
-            // 4 f32 texels per field value (Rgba32Float layout: [v, 0, 0, 0]).
-            texels: client.empty(num_elem * 4 * core::mem::size_of::<f32>()),
+            // 1 f32 texel per field value (R32Float layout).
+            texels: client.empty(num_elem * core::mem::size_of::<f32>()),
             size_x,
             size_y,
         }
@@ -155,7 +155,7 @@ pub fn run_cubecl(
             ),
             CubeDim::new_2d(cube_dim, cube_dim),
             BufferArg::from_raw_parts(gpu_bufs.output.clone(), num_elem),
-            BufferArg::from_raw_parts(gpu_bufs.texels.clone(), num_elem * 4),
+            BufferArg::from_raw_parts(gpu_bufs.texels.clone(), num_elem),
             gpu_bufs.size_x,
             gpu_bufs.size_y,
         )

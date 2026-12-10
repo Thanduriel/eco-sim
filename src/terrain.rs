@@ -389,12 +389,14 @@ pub fn setup_terrain(
     let terrain = Terrain::new(3);
 
     // (debug) visualize fields.
-    // The active field is stored as `Rgba32Float` texels (`[value, 0, 0, 0]`, value in the
-    // red channel), matching what the cubecl prep kernel (`gpu::field_values_to_texels`)
+    // The active field is stored as `R32Float` texels (`[value]`, value in the red
+    // channel), matching what the cubecl prep kernel (`gpu::field_values_to_texels`)
     // writes, so the sim output can be moved into this texture with a GPU-only
-    // `copy_buffer_to_texture`. Sampling happens via `textureLoad` + manual bilinear in the
-    // shader: `Rgba32Float` is not linearly filterable without the `float32-filterable`
-    // feature (one bad binding would break the whole material).
+    // `copy_buffer_to_texture`. (The field-vis shader samples only `.r` via
+    // `textureLoad`, so a single-channel format carries everything; only the water
+    // surface texture needs the extra channels.) Sampling happens via `textureLoad` +
+    // manual bilinear in the shader: `R32Float` is not linearly filterable without the
+    // `float32-filterable` feature (one bad binding would break the whole material).
     let mut field_vis_image = Image::new_uninit(
         Extent3d {
             width: terrain.height_map.size.x as u32,
@@ -491,8 +493,8 @@ fn visible_field(field_type: FieldType, surface: &Surface) -> Option<&domain::Fi
     }
 }
 
-/// Writes the field values into the `Rgba32Float` texture (value in the red channel,
-/// `[v, 0, 0, 0]` texels), resizing it if the field's resolution changed. Used for
+/// Writes the field values into the `R32Float` texture (value in the red channel,
+/// one f32 per texel), resizing it if the field's resolution changed. Used for
 /// CPU-resident fields; GPU-resident fields are written to the same texture by the
 /// render-world `copy_buffer_to_texture` path instead.
 fn write_field_to_image(image: &mut Image, field: &domain::Field<f32>) {
@@ -506,15 +508,14 @@ fn write_field_to_image(image: &mut Image, field: &domain::Field<f32>) {
         image.resize(extent);
     }
     if image.data.is_none() {
-        image.data = Some(vec![0u8; (n * n) as usize * core::mem::size_of::<f32>() * 4]);
+        image.data = Some(vec![0u8; (n * n) as usize * core::mem::size_of::<f32>()]);
     }
     let Some(data) = image.data.as_mut() else {
         return;
     };
-    for (dst, &v) in data.chunks_exact_mut(16).zip(field.buffer.iter()) {
+    for (dst, &v) in data.chunks_exact_mut(4).zip(field.buffer.iter()) {
         let v = v.clamp(0.0, 1.0);
-        dst[0..4].copy_from_slice(&v.to_le_bytes());
-        dst[4..].fill(0);
+        dst.copy_from_slice(&v.to_le_bytes());
     }
 }
 
@@ -576,7 +577,8 @@ fn configure_field_vis(
             });
         }
         // The shader resamples with `textureLoad` + manual bilinear interpolation, so the
-        // sampler is never used for fields; keep it nearest to be safe on Rgba32Float.
+        // sampler is never used for fields; keep it nearest (R32Float is not filterable
+        // without the `float32-filterable` feature).
         image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor::nearest());
         if cpu_write {
             write_field_to_image(&mut image, &surface.veg_density);

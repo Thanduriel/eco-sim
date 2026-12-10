@@ -51,8 +51,8 @@ pub fn setup_gpu_context(
     commands.insert_resource(GpuContext { client });
 }
 
-/// One field value becomes one `Rgba32Float` texel (`[v, 0, 0, 0]`, value in the red
-/// channel), which is exactly the `block_copy_size` layout of `Rgba32Float` so
+/// One field value becomes one `R32Float` texel (`[v]`, value in the red channel),
+/// which is exactly the `block_copy_size` layout of `R32Float` so
 /// `copy_buffer_to_texture` can move it to the visualization texture byte-for-byte.
 ///
 /// `F` is generic so the kernel is reusable for any float scalar and stays testable on
@@ -72,11 +72,7 @@ pub fn field_values_to_texels<F: Float + LaunchArg>(
     }
 
     let idx = x + y * size_x;
-    let out = idx * 4;
-    output[out] = input[idx].clamp(F::new(0.0_f32), F::new(1.0_f32));
-    output[out + 1] = F::new(0.0_f32);
-    output[out + 2] = F::new(0.0_f32);
-    output[out + 3] = F::new(0.0_f32);
+    output[idx] = input[idx].clamp(F::new(0.0_f32), F::new(1.0_f32));
 }
 
 /// Which GPU-resident buffer currently backs the field visualization.
@@ -90,7 +86,7 @@ pub enum FieldVisSource {
 /// A cubecl-allocated buffer publishing GPU-resident texels for rendering.
 #[derive(Clone, Debug, Default)]
 pub struct VisBuffer {
-    /// Stream of `Rgba32Float` texels (value in the red channel); `None` until the
+    /// Stream of `R32Float` texels (value in the red channel); `None` until the
     /// first simulation tick ran.
     pub buffer: Option<wgpu::Buffer>,
     /// Byte offset into the buffer (cubecl may give back a slice of a larger block).
@@ -111,7 +107,7 @@ pub struct FieldVisGpuData {
     pub water: VisBuffer,
     /// Which of the above is currently displayed.
     pub source: FieldVisSource,
-    /// Target visualization texture (must be `Rgba32Float`).
+    /// Target visualization texture (must be `R32Float`).
     pub image: Handle<bevy::image::Image>,
     /// Whether the visualization currently displays data from a GPU buffer; the copy is
     /// skipped when false (e.g. when a CPU-resident field is shown instead).
@@ -220,11 +216,11 @@ fn copy_field_vis_to_texture(
     }
     let Some(buffer) = &src.buffer else { return };
     let Some(gpu_image) = images.get(&data.image) else { return };
-    if gpu_image.texture_descriptor.format != TextureFormat::Rgba32Float {
+    if gpu_image.texture_descriptor.format != TextureFormat::R32Float {
         return;
     }
-    // 4 f32 per texel.
-    let bytes_per_row = (src.width * core::mem::size_of::<f32>() as u32 * 4).max(256);
+    // 1 f32 per texel.
+    let bytes_per_row = (src.width * core::mem::size_of::<f32>() as u32).max(256);
     let mut encoder = render_device.create_command_encoder(&CommandEncoderDescriptor {
         label: Some("field_vis_tick_to_texture"),
     });

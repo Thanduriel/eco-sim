@@ -2431,7 +2431,7 @@
             let totals_h = buf_u(nblocks);
             let offsets_h = buf_u(nblocks + 1);
             let splat_counts_h = buf_u(cells_sq);
-            let splat_h = buf_f(cells_sq * 4);
+            let splat_h = buf_f(cells_sq);
             let surf_max_h = buf_u(cells_sq);
             let surf_max_full_h = buf_u(cells_sq);
             let surf_dil_h = buf_u(cells_sq);
@@ -2730,7 +2730,7 @@
                 counts_to_texels::launch_unchecked::<u32, f32>(
                     c, CubeCount::Static(wgs(cells_sq), 1, 1), CubeDim::new_1d(dim),
                     BufferArg::from_raw_parts(splat_counts_h.clone(), cells_sq),
-                    BufferArg::from_raw_parts(splat_h.clone(), cells_sq * 4),
+                    BufferArg::from_raw_parts(splat_h.clone(), cells_sq),
                     wp.debug_count_scale, splat_cells,
                 );
                 surface_clear::launch_unchecked::<u32>(

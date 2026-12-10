@@ -239,8 +239,11 @@ pub struct WaterParticles {
     /// Phase 3 surface: per-cell max particle height, encoded as `mm * 1000` in `u32`
     /// (`fetch_max`, integer atomics) ...
     pub surface_max: Handle,
-    /// ... converted into `Rgba32Float` texels `[surface_height, depth, 0, 0]` where
-    /// depth = surface - bilinear terrain height at the cell center.
+    /// ... converted into `Rgba32Float` texels `[surface_height, depth, coverage, 0]`
+    /// where depth = surface - bilinear terrain height at the cell center and coverage
+    /// marks cells inside the dilated envelope (all three are sampled by the surface
+    /// shader — the 4th channel is the padding `Rgba32Float` forces; there is no
+    /// `Rgb32Float` format).
     pub surface: Handle,
     /// Curvature stream for the surface-tension force: per-surface-cell
     /// `[tx, ty, tz, surf_height]` (inward pull vector for unit tension; height in m),
@@ -258,8 +261,8 @@ pub struct WaterParticles {
     pub surface_dil: Handle,
     /// Debug splat: per-cell particle count (`u32`, atomics) ...
     pub splat_counts: Handle,
-    /// ... converted into an `Rgba32Float` texel stream for the field overlay
-    /// ([normalized count, 0, 0, 0]).
+    /// ... converted into an `R32Float` texel stream for the field overlay
+    /// ([normalized count]).
     pub splat: Handle,
     pub cells: usize,
     /// True when the *b* buffers hold the latest state.
@@ -1879,8 +1882,8 @@ pub(super) fn particle_to_splat<I: Int + LaunchArg, F: Float + LaunchArg>(
     atomics[cell].fetch_add(I::new(1));
 }
 
-/// Convert per-cell counts into the `Rgba32Float` texel stream shown by the overlay
-/// ([min(count / scale, 1), 0, 0, 0]).
+/// Convert per-cell counts into the `R32Float` texel stream shown by the overlay
+/// ([min(count / scale, 1)]).
 #[cube(launch_unchecked)]
 pub(super) fn counts_to_texels<I: Int + LaunchArg, F: Float + LaunchArg>(
     counts: &[I],
@@ -1892,16 +1895,12 @@ pub(super) fn counts_to_texels<I: Int + LaunchArg, F: Float + LaunchArg>(
     if i >= cells * cells {
         terminate!();
     }
-    let p = i * 4;
     let v = clamp(
         F::cast_from(counts[i]) / scale,
         F::new(0.0_f32),
         F::new(1.0_f32),
     );
-    texels[p] = v;
-    texels[p + 1] = F::new(0.0_f32);
-    texels[p + 2] = F::new(0.0_f32);
-    texels[p + 3] = F::new(0.0_f32);
+    texels[i] = v;
 }
 
 /// Phase 3 surface kernels: per-cell maximum particle height on a 2D cell grid.
@@ -2754,7 +2753,8 @@ pub fn setup_water(
 
     let splat_cells = 256usize;
     let splat_counts = client.empty(splat_cells * splat_cells * core::mem::size_of::<u32>());
-    let splat = client.empty(splat_cells * splat_cells * 4 * core::mem::size_of::<f32>());
+    // R32Float texel stream (one f32 per cell; [count / debug_count_scale]).
+    let splat = client.empty(splat_cells * splat_cells * core::mem::size_of::<f32>());
     let surface_max = client.empty(splat_cells * splat_cells * core::mem::size_of::<u32>());
     let surface =
         client.empty(splat_cells * splat_cells * 4 * core::mem::size_of::<f32>());
@@ -3014,7 +3014,7 @@ pub fn run_water(
                 CubeCount::Static(cells_sq.div_ceil(dim as usize) as u32, 1, 1),
                 CubeDim::new_1d(dim),
                 BufferArg::from_raw_parts(p.splat_counts.clone(), cells_sq),
-                BufferArg::from_raw_parts(p.splat.clone(), cells_sq * 4),
+                BufferArg::from_raw_parts(p.splat.clone(), cells_sq),
                 wp.debug_count_scale,
                 p.cells,
             );
