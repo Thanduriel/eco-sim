@@ -530,7 +530,7 @@ pub(super) fn compute_density<F: Float + LaunchArg, I: Int + LaunchArg>(
 
     let support2 = F::new(4.0_f32) * h2;
     let mut rho = F::new(0.0_f32);
-    let mut rho_eff = F::new(0.0_f32);
+    let rho_eff : F;// = F::new(0.0_f32);
     // delta-SPH density diffusion accumulation (uses the previous pass's densities).
     // The whole term is dead when `diffusion == 0` (production default): guard the
     // rho_prev loads — they are a second per-neighbor array read, i.e. ~half the
