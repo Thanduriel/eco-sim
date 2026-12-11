@@ -7,13 +7,25 @@ use bevy::{
     shader::ShaderRef,
 };
 
-#[derive(Resource, egui_probe::EguiProbe)]
+#[derive(Resource, Clone, egui_probe::EguiProbe)]
 pub struct GrassParameters {
+    /// Organism lifetime in game-seconds before it dies (age = accumulated delta).
+    #[egui_probe(range = 1.0..=600.0 by 5.0)]
     pub max_age: f32,
+    /// Radius (m) of the circle in which a new organism spawns around a seed.
+    #[egui_probe(range = 0.0..=10.0 by 0.1)]
     pub spawn_radius: f32,
+    /// Maximum random tilt (radians) of a spawned blade away from vertical.
+    #[egui_probe(range = 0.0..=3.14159265 by 0.01)]
     pub orientation_max_angle: f32,
+    /// Depth (m) below the terrain surface at which a spawn ray is grounded.
+    #[egui_probe(range = 0.0..=1.0 by 0.01)]
     pub below_surface_depth: f32,
+    /// Land area (m²) claimed per organism per second of growth.
+    #[egui_probe(range = 0.0..=5.0 by 0.01)]
     pub surface_area: f32,
+    /// Water (soil-moisture units) consumed per organism per game-second.
+    #[egui_probe(range = 0.0..=1.0 by 0.001)]
     pub water_usage: f32,
 }
 
