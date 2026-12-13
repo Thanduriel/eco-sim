@@ -30,6 +30,18 @@
         // destroying their own instances in parallel: intermittent SIGSEGV inside
         // libvulkan (observed ~1 in 3 parallel runs, never with --test-threads=1).
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        // NO GL/GLES backends: wgpu's default `Backends::all()` probes the OpenGL
+        // backend via EGL on Linux, which pulls the Mesa EGL/GBM stack AND the NVIDIA
+        // GL/GLX stack (glvnd EGL -> libnvidia-egl -> libGLX_nvidia ->
+        // libnvidia-glcore + libnvidia-glvkspirv) into the test process. NVIDIA's
+        // teardown of that stack from the atexit path is an intermittent SIGSEGV at
+        // process exit — after the tests already printed `test result: ok` — verified
+        // from systemd coredumps: the identical libGLX_nvidia+0xe3009 ->
+        // libnvidia-glcore backtrace recurs since Nov 15 (long predating the recent
+        // water changes), ~1 in 4-5 parallel full runs here, never with
+        // --test-threads=1. The headless GPU tests only need the GPU backend
+        // (PRIMARY keeps Vulkan/Metal/DX12 for portability): never touch GL.
+        desc.backends = wgpu::Backends::PRIMARY;
         desc.flags.remove(wgpu::InstanceFlags::DEBUG);
         let instance = wgpu::Instance::new(desc);
         let adapter = bevy::tasks::block_on(instance.request_adapter(

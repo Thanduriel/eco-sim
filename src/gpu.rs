@@ -59,8 +59,16 @@ pub fn setup_gpu_context(
     render_adapter: Res<RenderAdapter>,
 ) {
     let adapter = render_adapter.clone().into_inner();
+    // Backends::PRIMARY, not the default `Backends::all()`: this instance only ever
+    // wraps Bevy's (Vulkan) adapter for cubecl, and the GL/GLES flags would make wgpu
+    // probe the OpenGL backend via EGL — loading the Mesa EGL/GBM stack plus the NVIDIA
+    // GL/GLX stack (libGLX_nvidia -> libnvidia-glcore), whose atexit teardown is the
+    // driver-side SIGSEGV the test harness documents (`test_gpu_client`) at process
+    // exit. Same hazard applies to `cargo run` exits; PRIMARY keeps Vulkan/Metal/DX12.
+    let mut gpu_instance_desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    gpu_instance_desc.backends = wgpu::Backends::PRIMARY;
     let setup = cubecl::wgpu::WgpuSetup {
-        instance: wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle()),
+        instance: wgpu::Instance::new(gpu_instance_desc),
         adapter,
         device: render_device.wgpu_device().clone(),
         queue: render_queue.clone().into_inner(),
