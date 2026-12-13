@@ -156,8 +156,9 @@
         }
     }
 
-    /// Minimal in-test equivalent of `WaterParticles` (uses `use_grid = 0`, so the atomic
-    /// grid kernels are never launched — the cubecl CPU runtime has no atomics).
+    /// Minimal in-test equivalent of `WaterParticles` (runs `NeighborSearch::Dense`, so
+    /// the atomic grid kernels are never launched — the cubecl CPU runtime has no
+    /// atomics).
     struct Rig {
         client: Client,
         pos_a: Handle,
@@ -411,7 +412,7 @@
                     rig.terrain_x,
                     rig.terrain_y,
                     1,
-                    0,
+                    BoundaryMode::Closed,
                 );
                 finish_verlet::launch_unchecked::<f32>(
                     &rig.client,
@@ -1094,7 +1095,7 @@
     /// non-zeroed counts buffer, so every cell's atomics started at count(cell) and the
     /// list landed one count late. Fixed by re-zeroing counts between the prefix and the
     /// scatter (`build_grid`). Skips when no adapter is present (CPU runtime has no
-    /// atomics; `use_grid = 0` tests cover that path).
+    /// atomics; the `NeighborSearch::Dense` tests cover that path).
     #[test]
     fn grid_cell_lists_are_consistent_on_gpu() {
         let Some(client) = test_gpu_client() else {
@@ -1381,9 +1382,10 @@
         }
     }
 
-    /// Grid physics at production-ish scale (6144 particles, use_grid=1): a number of
-    /// substeps must run and the accelerations must stay finite and plausible. This is
-    /// the coverage the Rig tests lack (they run the dense all-pairs path).
+    /// Grid physics at production-ish scale (6144 particles, the unsorted `UniformGrid`
+    /// sweep): a number of substeps must run and the accelerations must stay finite and
+    /// plausible. This is the coverage the Rig tests lack (they run the dense all-pairs
+    /// path).
     #[test]
     fn grid_physics_stays_finite_at_scale() {
         let Some(client) = test_gpu_client() else {
@@ -2404,7 +2406,7 @@
 
         let sph = SphParams::from_water_parameters(&wp, s, crate::domain::SIZE_F32.x);
         let SphParams {
-            h, h2, sigma, mass, rho0, rho_min_frac, b, gamma, alpha, speed_of_sound, neighbor,
+            h, h2, sigma, mass, rho0, rho_min_frac, b, gamma, alpha, speed_of_sound,
             domain, gravity, friction, boundary, correction, xsph, diffusion, ..
         } = sph;
         let dt = 1.0 / crate::parameters::PHYSICS_TICKS_PER_SEC as f32 / wp.substeps.max(1) as f32;
@@ -2583,10 +2585,13 @@
                     BufferArg::from_raw_parts(terr_h.clone(), tx * ty),
                     tx, ty, h, h2, sigma, mass, diffusion, rho0, rho_min_frac, b, gamma,
                     cell_inv, domain, cells_x, cells_y, cells_z, num,
-                    neighbor as u32, boundary as u32, correction as u32,
                     BufferArg::from_raw_parts(surf_h.clone(), cells_sq),
                     0.0_f32,
                     splat_cells, grid_y0,
+                    // The per-kernel columns bench the UNSORTED grid sweep (the buffers
+                    // are never cell-order-sorted here; the listed data is real, so the
+                    // comptime mode is `UniformGrid`, NOT the production default).
+                    NeighborSearch::UniformGrid, boundary, correction,
                 );
                 compute_force::launch_unchecked::<f32, u32>(
                     &client, CubeCount::Static(wgs(num), 1, 1), CubeDim::new_1d(dim),
@@ -2598,11 +2603,12 @@
                     BufferArg::from_raw_parts(acc_h.clone(), num),
                     BufferArg::from_raw_parts(delta_h.clone(), num),
                     h, h2, sigma, mass, alpha, speed_of_sound, xsph, 0.0, cell_inv, domain,
-                    cells_x, cells_y, cells_z, num, neighbor as u32, boundary as u32,
+                    cells_x, cells_y, cells_z, num,
                     BufferArg::from_raw_parts(surf_h.clone(), cells_sq),
                     0.0_f32,
                     0.0_f32,
                     splat_cells, grid_y0,
+                    NeighborSearch::UniformGrid, boundary,
                 );
                 integrate_half::launch_unchecked::<f32>(
                     &client, CubeCount::Static(wgs(num), 1, 1), CubeDim::new_1d(dim),
@@ -2614,7 +2620,7 @@
                     BufferArg::from_raw_parts(p.vel_b.clone(), num),
                     BufferArg::from_raw_parts(terr_h.clone(), tx * ty),
                     dt, gravity, domain, friction, xsph, h, tx, ty, num,
-                    boundary as u32,
+                    boundary,
                 );
                 finish_verlet::launch_unchecked::<f32>(
                     &client, CubeCount::Static(wgs(num), 1, 1), CubeDim::new_1d(dim),
@@ -2709,10 +2715,10 @@
                     BufferArg::from_raw_parts(terr_h.clone(), tx * ty),
                     tx, ty, h, h2, sigma, mass, diffusion, rho0, rho_min_frac, b, gamma,
                     cell_inv, domain, cells_x, cells_y, cells_z, num,
-                    neighbor as u32, boundary as u32, correction as u32,
                     BufferArg::from_raw_parts(surf_h.clone(), cells_sq),
                     0.0_f32,
                     splat_cells, grid_y0,
+                    NeighborSearch::UniformGrid, boundary, correction,
                 );
             });
             let t_f = bench(&client, ITERS, |c| unsafe {
@@ -2726,11 +2732,12 @@
                     BufferArg::from_raw_parts(acc_h.clone(), num),
                     BufferArg::from_raw_parts(delta_h.clone(), num),
                     h, h2, sigma, mass, alpha, speed_of_sound, xsph, 0.0, cell_inv, domain,
-                    cells_x, cells_y, cells_z, num, neighbor as u32, boundary as u32,
+                    cells_x, cells_y, cells_z, num,
                     BufferArg::from_raw_parts(surf_h.clone(), cells_sq),
                     0.0_f32,
                     0.0_f32,
                     splat_cells, grid_y0,
+                    NeighborSearch::UniformGrid, boundary,
                 );
             });
             let t_i = bench(&client, ITERS, |c| unsafe {
@@ -2744,7 +2751,7 @@
                     BufferArg::from_raw_parts(p.vel_b.clone(), num),
                     BufferArg::from_raw_parts(terr_h.clone(), tx * ty),
                     dt, gravity, domain, friction, xsph, h, tx, ty, num,
-                    boundary as u32,
+                    boundary,
                 );
             });
             let t_fin = bench(&client, ITERS, |c| unsafe {
@@ -3054,6 +3061,14 @@
                 cohesion_gate: 0.0,
                 diffusion,
             };
+            // The reference runs the unsorted grid sweep (no cell-order sort on the
+            // reference path); the production tick's variant is the sorted one — the
+            // data is `grid_reorder`ed inside `sph_tick`, so its sweep is the
+            // identity-list specialization.
+            let sph_tick_params = SphParams {
+                neighbor: NeighborSearch::UniformGridSorted,
+                ..sph
+            };
             let reference = mk();
             // Reference: 4 substeps with 2 full evaluations each.
             let mut use_b = false;
@@ -3069,7 +3084,7 @@
                 use_b = !use_b;
             }
             let mut tick = mk();
-            sph_tick(&client, &mut tick, sph, dt, 4);
+            sph_tick(&client, &mut tick, sph_tick_params, dt, 4);
             // The delta-SPH path still recomputes the first evaluation: bit-identical.
             // The default path reuses the previous end-of-step force for the half-step
             // (standard velocity-Verlet): within one half-kick (a·dt/2) of the
@@ -3080,6 +3095,29 @@
                 (1e-3_f32, 5e-2_f32)
             };
             compare(label, &reference, &tick, diffusion, pos_tol, vel_tol);
+            // The unsorted `UniformGrid` tick is a supported configuration too (grid
+            // rebuilt per substep, list indirection): same tolerances, and the
+            // summation order now matches the reference's exactly (no cell-order sort,
+            // so the ~2e-7 within-cell reorder difference disappears).
+            let mut tick_unsorted = mk();
+            sph_tick(
+                &client,
+                &mut tick_unsorted,
+                SphParams {
+                    neighbor: NeighborSearch::UniformGrid,
+                    ..sph
+                },
+                dt,
+                4,
+            );
+            compare(
+                &format!("{label} (unsorted tick)"),
+                &reference,
+                &tick_unsorted,
+                diffusion,
+                pos_tol,
+                vel_tol,
+            );
         }
     }
 
@@ -3177,7 +3215,7 @@
             gamma: 7.0,
             alpha: 0.3,
             speed_of_sound: 40.0,
-            neighbor: NeighborSearch::UniformGrid,
+            neighbor: NeighborSearch::UniformGridSorted,
             domain: 64.0,
             gravity: 9.81,
             friction: 3.0,
@@ -3250,7 +3288,7 @@
         vel: &[F],
         state: &[F],
         // Dense probe: the grid args are placeholders (never read); the probe compares
-        // against the cached force path with use_grid = 0.
+        // against the cached force path's `NeighborSearch::Dense` sweep.
         _scan: &[I],
         _list: &[I],
         acc: &mut [F],
@@ -3404,10 +3442,12 @@
                 BufferArg::from_raw_parts(terr_h.clone(), gx * gx),
                 gx, gx, h, h2, sigma, mass, 0.0, rho0, 1.0, b, gamma,
                 1.0 / (2.0 * h), 64.0, 1, 1, 1, num,
-                0, 0, 1,
                 BufferArg::from_raw_parts(alloc(4), 1),
                 0.0_f32,
                 1, 0.0_f32,
+                // Dense probe (no grid, closed box, correction on) — the old
+                // `0, 0, 1` use_grid/periodic/floor_ghosts codes.
+                NeighborSearch::Dense, BoundaryMode::Closed, BoundaryCorrection::On,
             );
         }
         // New (cached) force and old (inline) force on the identical state.
@@ -3424,11 +3464,12 @@
                 BufferArg::from_raw_parts(acc_new.clone(), num),
                 BufferArg::from_raw_parts(alloc(4), 1),
                 h, h2, sigma, mass, alpha, 40.0, 0.0, 0.0, 1.0 / (2.0 * h), 64.0,
-                1, 1, 1, num, 0, 0,
+                1, 1, 1, num,
                 BufferArg::from_raw_parts(alloc(4), 1),
                 0.0_f32,
                 0.0_f32,
                 1, 0.0_f32,
+                NeighborSearch::Dense, BoundaryMode::Closed,
             );
             probe_force_old::launch_unchecked::<f32, u32>(
                 client,

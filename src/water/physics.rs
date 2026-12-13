@@ -11,13 +11,15 @@
 //!
 //! All state stays on the GPU via cubecl on Bevy's device (see `gpu.rs`).
 //!
-//! Neighbor search: the *physics* kernels take a `NeighborSearch` switch. Production
-//! runs `UniformGrid` (cell lists built with integer atomics: zero -> count -> prefix ->
-//! scatter); `Dense` (all-pairs) remains the CPU-runtime test path (the cubecl CPU
-//! runtime has no atomics). The scatter must atomically claim slots against a *zeroed*
-//! counter array — the count pass leaves the counters at the per-cell totals, so the
-//! scatter re-zeros them first (see `build_grid`). `grid_cell_lists_are_consistent_on_gpu`
-//! pins the count/prefix/scatter invariant on the GPU.
+//! Neighbor search: the *physics* kernels take a `NeighborSearch` `#[comptime]` argument
+//! (each variant is a separately compiled kernel). Production runs `UniformGridSorted`
+//! (cell lists built with integer atomics: zero -> count -> prefix -> scatter, then the
+//! cell-order sort `grid_reorder`); `Dense` (all-pairs) remains the CPU-runtime test path
+//! (the cubecl CPU runtime has no atomics). The scatter must atomically claim slots
+//! against a *zeroed* counter array — the count pass leaves the counters at the per-cell
+//! totals, so the scatter re-zeros them first (see `build_grid`).
+//! `grid_cell_lists_are_consistent_on_gpu` pins the count/prefix/scatter invariant on
+//! the GPU.
 
 use bevy::prelude::*;
 use cubecl::prelude::*;
@@ -29,9 +31,12 @@ use crate::gpu;
 use crate::parameters;
 use crate::terrain;
 
-/// Boundary model of the domain. Kernels receive the `u32` discriminant (cubecl kernel
-/// arguments must be plain values, so the enum is the host-side spelling of those codes).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+/// Boundary model of the domain. Kernels receive it as a `#[comptime]` argument
+/// (cubecl kernel arguments must be plain values, so the enum is the host-side spelling
+/// of those codes) — the boundary never changes at runtime, and the comptime value folds
+/// the per-launch `if` dispatch out of the compiled kernel. `Hash` is required for the
+/// comptime cache key.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 #[repr(u32)]
 #[allow(dead_code)] // FullPeriodic/PeriodicXZFloor are constructed by the analytic tests
 pub enum BoundaryMode {
@@ -44,21 +49,34 @@ pub enum BoundaryMode {
     PeriodicXZFloor = 2,
 }
 
-/// Neighbor search strategy (kernels receive the `u32` discriminant).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+/// Neighbor search strategy. The density/force sweep kernels receive it as a
+/// `#[comptime]` argument — each variant is a separately compiled kernel specialization
+/// (the comptime value is part of the kernel's cache key), which is what the old numeric
+/// `use_grid` flag used to select at runtime (Dense=0 / Grid=1 / GridSorted=2). `Hash` is
+/// required for the comptime cache key; `#[derive_cube_comptime]` (cubecl's helper for
+/// exactly this) would add the same derives.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 #[repr(u32)]
 pub enum NeighborSearch {
     /// Dense all-pairs loop. Kept for the CPU test runtime, which has no atomics.
     #[default]
     Dense = 0,
-    /// Uniform grid built with integer atomics (production).
+    /// Uniform grid built with integer atomics; the cell list carries the indirection
+    /// (`pos[list[k]]` — unsorted data).
     UniformGrid = 1,
+    /// Uniform grid on cell-order-sorted data (`grid_reorder`): the cell list is the
+    /// identity, so the sweeps read slot `k` directly — the sorted-data specialization
+    /// of the same search. `sph_tick` sorts after every grid build when this is set.
+    UniformGridSorted = 2,
 }
 
 /// Analytic half-space density correction at solid boundaries (1/0 in the old naming;
 /// the kernel used to be called `floor_ghosts` for a ghost-particle scheme that was
 /// since replaced — the parameter activates the current correction, not ghosts).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+/// Passed to `compute_density` as a `#[comptime]` argument: the correction is fixed per
+/// launch, so its branch is baked out of the specialized kernel. `Hash` is required for
+/// the comptime cache key.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 #[repr(u32)]
 pub enum BoundaryCorrection {
     #[default]
@@ -158,7 +176,10 @@ impl SphParams {
             gamma: wp.gamma,
             alpha: wp.viscosity_alpha,
             speed_of_sound: wp.sound_speed,
-            neighbor: NeighborSearch::UniformGrid,
+            // Production: uniform grid (integer atomics) + cell-order sort, so the
+            // density/force sweeps read coalesced memory (the comptime `GridSorted`
+            // kernel omits the list indirection load).
+            neighbor: NeighborSearch::UniformGridSorted,
             domain,
             gravity: 9.81,
             friction: wp.terrain_friction,
@@ -525,9 +546,13 @@ pub(super) fn grid_reorder<F: Float + LaunchArg, I: Int + LaunchArg>(
 }
 
 /// Summation density: `rho_i = m sum_j W(|r_i - r_j|)` plus the Tait pressure stored next
-/// to it in `state` (`[rho, p, 0, 0]`). `use_grid=0` scans all particles (used by the
-/// CPU-runtime tests); `use_grid=1` iterates the 3x3x3 cell neighborhood; `use_grid=2`
-/// does the same on cell-sorted data (`grid_reorder`), reading slot `k` directly.
+/// to it in `state` (`[rho, p, 0, 0]`). `neighbor` is `#[comptime]`: `Dense` scans all
+/// particles (the CPU-runtime tests), `UniformGrid` iterates the 3x3x3 cell
+/// neighborhood through the indirection list, `UniformGridSorted` does the same on
+/// cell-sorted data (`grid_reorder`) reading slot `k` directly. `boundary` (the
+/// `periodic` switch, dense path only) and `correction` (the `floor_ghosts` switch) are
+/// comptime for the same reason — none of them change at runtime, and each dtype is a
+/// separately compiled kernel.
 #[cube(launch_unchecked)]
 pub(super) fn compute_density<F: Float + LaunchArg, I: Int + LaunchArg>(
     pos: &[Vector<F, Const<4>>],
@@ -557,9 +582,6 @@ pub(super) fn compute_density<F: Float + LaunchArg, I: Int + LaunchArg>(
     cy: usize,
     cz: usize,
     num: usize,
-    use_grid: u32,
-    periodic: u32,
-    floor_ghosts: u32,
     // Curvature-gate stream (see `cohesion_gate`): one-tick-old `[tx, ty, tz, surf_y]`
     // per surface cell; a 1-element dummy when `curv_thresh == 0` (the Rig never runs
     // the surface stream).
@@ -569,6 +591,9 @@ pub(super) fn compute_density<F: Float + LaunchArg, I: Int + LaunchArg>(
     // Grid y origin (m): pools settle below y = 0, which the old 0-origin grid
     // clamped into ONE cell layer (+40-60% tick cost for sunken water).
     grid_y0: F,
+    #[comptime] neighbor: NeighborSearch,
+    #[comptime] boundary: BoundaryMode,
+    #[comptime] correction: BoundaryCorrection,
 ) {
     let i = ABSOLUTE_POS_X as usize;
     if i >= num {
@@ -594,14 +619,14 @@ pub(super) fn compute_density<F: Float + LaunchArg, I: Int + LaunchArg>(
         F::new(0.0_f32)
     };
 
-    if use_grid == 0 {
+    if comptime![neighbor == NeighborSearch::Dense] {
         for j in 0..num {
             {
                 let pvj = pos[j];
                 let mut dx = xi - pvj.extract(0usize);
                 let mut dy = yi - pvj.extract(1usize);
                 let mut dz = zi - pvj.extract(2usize);
-                if periodic == 1 {
+                if comptime![boundary == BoundaryMode::FullPeriodic] {
                     let half = domain * F::new(0.5_f32);
                     if dx > half {
                         dx = dx - domain;
@@ -622,7 +647,7 @@ pub(super) fn compute_density<F: Float + LaunchArg, I: Int + LaunchArg>(
                         dz = dz + domain;
                     }
                 }
-                if periodic == 2 {
+                if comptime![boundary == BoundaryMode::PeriodicXZFloor] {
                     let half = domain * F::new(0.5_f32);
                     if dx > half {
                         dx = dx - domain;
@@ -702,9 +727,12 @@ pub(super) fn compute_density<F: Float + LaunchArg, I: Int + LaunchArg>(
                         let r_start = usize::cast_from(scan[row + x_lo as usize]);
                         let r_end = usize::cast_from(scan[row + x_hi as usize + 1]);
                         for k in r_start..r_end {
-                            // Sorted data (use_grid == 2, see `grid_reorder`): list is
-                            // the identity, skip the indirection load.
-                            let j = if use_grid == 2 { k } else { usize::cast_from(list[k]) };
+                            // Sorted data (`UniformGridSorted`, see `grid_reorder`):
+                            // list is the identity, skip the indirection load.
+                            let mut j = k;
+                            if comptime![neighbor != NeighborSearch::UniformGridSorted] {
+                                j = usize::cast_from(list[k]);
+                            }
                             {
                                 let pvj = pos[j];
                                 let dx = xi - pvj.extract(0usize);
@@ -733,7 +761,7 @@ pub(super) fn compute_density<F: Float + LaunchArg, I: Int + LaunchArg>(
         }
     }
 
-    if floor_ghosts == 1 {
+    if comptime![correction == BoundaryCorrection::On] {
         // Half-space boundary renormalization: the summation density near a solid
         // boundary is truncated (missing kernel support below the wall). c(q0) is the
         // analytic support fraction; dividing restores the continuum density WITHOUT
@@ -933,12 +961,12 @@ pub(super) fn compute_density<F: Float + LaunchArg, I: Int + LaunchArg>(
                 blw
             }
         };
-        // Closed-box world walls (periodic == 0) are boundaries too: their deficit is
-        // added SEPARATELY (an exact plane, always a true half-space bound). The old
-        // `d = min(d, dw)` folded the nearest wall into the primary distance, which is
-        // right for walls alone but counts only ONE of the two truncations in a
-        // wall+terrain corner (the pile there rested under-corrected).
-        let below = if periodic == 0 {
+        // Closed-box world walls (`BoundaryMode::Closed`) are boundaries too: their
+        // deficit is added SEPARATELY (an exact plane, always a true half-space bound).
+        // The old `d = min(d, dw)` folded the nearest wall into the primary distance,
+        // which is right for walls alone but counts only ONE of the two truncations in
+        // a wall+terrain corner (the pile there rested under-corrected).
+        let below = if comptime![boundary == BoundaryMode::Closed] {
             let dw = xi.min(domain - xi).min(zi).min(domain - zi).max(F::new(0.001_f32));
             d + {
                 let bq = ((dw / h)).min(F::new(2.0_f32));
@@ -1099,8 +1127,6 @@ pub(super) fn compute_force<F: Float + LaunchArg, I: Int + LaunchArg>(
     cy: usize,
     cz: usize,
     num: usize,
-    use_grid: u32,
-    periodic: u32,
     // Curvature tension (see `surface_curvature`): [tx, ty, tz, surf_y] per surface
     // cell, the tension coefficient, and the surface cells per axis (the surface grid
     // spans the whole domain, so cell size = domain / surf_cells). `surf` is a 1-element
@@ -1112,6 +1138,10 @@ pub(super) fn compute_force<F: Float + LaunchArg, I: Int + LaunchArg>(
     // Grid y origin (m): pools settle below y = 0, which the old 0-origin grid
     // clamped into ONE cell layer (+40-60% tick cost for sunken water).
     grid_y0: F,
+    // Comptime dispatch, same rationale as `compute_density`: the sweep shape
+    // (`use_grid`) and the periodic wrap demand are fixed per launch.
+    #[comptime] neighbor: NeighborSearch,
+    #[comptime] boundary: BoundaryMode,
 ) {
     let i = ABSOLUTE_POS_X as usize;
     if i >= num {
@@ -1143,14 +1173,14 @@ pub(super) fn compute_force<F: Float + LaunchArg, I: Int + LaunchArg>(
     let mut avy = F::new(0.0_f32);
     let mut avz = F::new(0.0_f32);
 
-    if use_grid == 0 {
+    if comptime![neighbor == NeighborSearch::Dense] {
         for j in 0..num {
             if j != i {
                 let pvj = pos[j];
                 let mut dx = xi - pvj.extract(0usize);
                 let mut dy = yi - pvj.extract(1usize);
                 let mut dz = zi - pvj.extract(2usize);
-                if periodic == 1 {
+                if comptime![boundary == BoundaryMode::FullPeriodic] {
                     let half = domain * F::new(0.5_f32);
                     if dx > half {
                         dx = dx - domain;
@@ -1171,7 +1201,7 @@ pub(super) fn compute_force<F: Float + LaunchArg, I: Int + LaunchArg>(
                         dz = dz + domain;
                     }
                 }
-                if periodic == 2 {
+                if comptime![boundary == BoundaryMode::PeriodicXZFloor] {
                     let half = domain * F::new(0.5_f32);
                     if dx > half {
                         dx = dx - domain;
@@ -1257,7 +1287,7 @@ pub(super) fn compute_force<F: Float + LaunchArg, I: Int + LaunchArg>(
         }
         }
     }
-    if use_grid != 0 {
+    if comptime![neighbor != NeighborSearch::Dense] {
         let x = clamp(
             xi * cell_inv,
             F::new(0.0_f32),
@@ -1293,9 +1323,12 @@ pub(super) fn compute_force<F: Float + LaunchArg, I: Int + LaunchArg>(
                         let r_start = usize::cast_from(scan[row + x_lo as usize]);
                         let r_end = usize::cast_from(scan[row + x_hi as usize + 1]);
                         for k in r_start..r_end {
-                            // Sorted data (use_grid == 2, see `grid_reorder`): list is
-                            // the identity, skip the indirection load.
-                            let j = if use_grid == 2 { k } else { usize::cast_from(list[k]) };
+                            // Sorted data (`UniformGridSorted`, see `grid_reorder`):
+                            // list is the identity, skip the indirection load.
+                            let mut j = k;
+                            if comptime![neighbor != NeighborSearch::UniformGridSorted] {
+                                j = usize::cast_from(list[k]);
+                            }
                             if j != i {
                                 let pvj = pos[j];
                                 let dx = xi - pvj.extract(0usize);
@@ -1426,7 +1459,9 @@ pub(super) fn integrate_half<F: Float + LaunchArg>(
     tx: usize,
     ty: usize,
     num: usize,
-    periodic: u32,
+    // Comptime: the boundary model never changes at runtime; the selected branch is the
+    // only code compiled into the specialized kernel.
+    #[comptime] boundary: BoundaryMode,
 ) {
     let i = ABSOLUTE_POS_X as usize;
     if i >= num {
@@ -1456,13 +1491,13 @@ pub(super) fn integrate_half<F: Float + LaunchArg>(
     let mut y = pi.extract(1usize) + vy * dt;
     let mut z = pi.extract(2usize) + vz * dt;
 
-    if periodic == 1 {
+    if comptime![boundary == BoundaryMode::FullPeriodic] {
         // Wrap into [0, domain) on all axes; no walls, no terrain, no friction.
         x = x - domain_size * (x / domain_size).floor();
         y = y - domain_size * (y / domain_size).floor();
         z = z - domain_size * (z / domain_size).floor();
     } else {
-    if periodic == 2 {
+    if comptime![boundary == BoundaryMode::PeriodicXZFloor] {
         // Periodic x/z with a hard floor. The contact stand-off is half a particle
         // spacing (s = h/1.3): a layer resting ON the wall plane (y=0) would double-count
         // with its own mirror ghost (the classic MPM resolution requires the equilibrium
@@ -1641,7 +1676,9 @@ pub(super) fn integrate_half_finish<F: Float + LaunchArg>(
     tx: usize,
     ty: usize,
     num: usize,
-    periodic: u32,
+    // Comptime: the boundary model never changes at runtime; the selected branch is the
+    // only code compiled into the specialized kernel.
+    #[comptime] boundary: BoundaryMode,
 ) {
     let i = ABSOLUTE_POS_X as usize;
     if i >= num {
@@ -1695,13 +1732,13 @@ pub(super) fn integrate_half_finish<F: Float + LaunchArg>(
     let mut y = pi.extract(1usize) + vy * dt;
     let mut z = pi.extract(2usize) + vz * dt;
 
-    if periodic == 1 {
+    if comptime![boundary == BoundaryMode::FullPeriodic] {
         // Wrap into [0, domain) on all axes; no walls, no terrain, no friction.
         x = x - domain_size * (x / domain_size).floor();
         y = y - domain_size * (y / domain_size).floor();
         z = z - domain_size * (z / domain_size).floor();
     } else {
-    if periodic == 2 {
+    if comptime![boundary == BoundaryMode::PeriodicXZFloor] {
         // Periodic x/z with a hard floor. The contact stand-off is half a particle
         // spacing (s = h/1.3): a layer resting ON the wall plane (y=0) would double-count
         // with its own mirror ghost (the classic MPM resolution requires the equilibrium
@@ -2458,6 +2495,17 @@ pub(super) fn launch_density(
     let dim = LAUNCH_DIM;
     let cells = p.cells_x * p.cells_y * p.cells_z;
     let cell_inv = p.cell_inv;
+    // The sweep shape for THIS launch (the comptime kernel arg — the value only selects
+    // the compiled specialization). `sorted` is the caller's guarantee that the cell
+    // list is the identity (`grid_reorder`); only then is the indirection-free
+    // GridSorted kernel valid. `sph_substep`'s reference path always passes false, even
+    // with the production default (its data is NOT sorted — the sort is `sph_tick`'s
+    // job), so the grid sweep runs through the list there.
+    let mode = match (neighbor, sorted) {
+        (NeighborSearch::UniformGridSorted, true) => NeighborSearch::UniformGridSorted,
+        (NeighborSearch::Dense, _) => NeighborSearch::Dense,
+        _ => NeighborSearch::UniformGrid,
+    };
     unsafe {
         compute_density::launch_unchecked::<f32, u32>(
             client,
@@ -2487,12 +2535,12 @@ pub(super) fn launch_density(
             p.cells_y,
             p.cells_z,
             p.num,
-            neighbor as u32 + (sorted && neighbor == NeighborSearch::UniformGrid) as u32,
-            boundary as u32,
-            correction as u32,
             BufferArg::from_raw_parts(p.surface_tension.clone(), p.cells * p.cells),
             cohesion_gate,
             p.cells, p.grid_y0,
+            mode,
+            boundary,
+            correction,
         );
     }
 }
@@ -2516,6 +2564,13 @@ pub(super) fn launch_force(
     let dim = LAUNCH_DIM;
     let cells = p.cells_x * p.cells_y * p.cells_z;
     let cell_inv = p.cell_inv;
+    // Same comptime sweep-shape selection as `launch_density` (see there): `sorted` is
+    // the caller's identity-list guarantee.
+    let mode = match (neighbor, sorted) {
+        (NeighborSearch::UniformGridSorted, true) => NeighborSearch::UniformGridSorted,
+        (NeighborSearch::Dense, _) => NeighborSearch::Dense,
+        _ => NeighborSearch::UniformGrid,
+    };
     unsafe {
         compute_force::launch_unchecked::<f32, u32>(
             client,
@@ -2542,12 +2597,12 @@ pub(super) fn launch_force(
             p.cells_y,
             p.cells_z,
             p.num,
-            neighbor as u32 + (sorted && neighbor == NeighborSearch::UniformGrid) as u32,
-            boundary as u32,
             BufferArg::from_raw_parts(p.surface_tension.clone(), p.cells * p.cells),
             tension,
             cohesion_gate,
             p.cells, p.grid_y0,
+            mode,
+            boundary,
         );
     }
 }
@@ -2580,7 +2635,7 @@ pub(super) fn sph_substep(
     let dim = LAUNCH_DIM;
 
     // Force at the current positions.
-    if neighbor == NeighborSearch::UniformGrid {
+    if neighbor != NeighborSearch::Dense {
         build_grid(client, p, pos_in);
     }
     sph_force_pass(
@@ -2616,12 +2671,12 @@ pub(super) fn sph_substep(
             p.terrain_x,
             p.terrain_y,
             p.num,
-            boundary as u32,
+            boundary,
         );
     }
 
     // Force at the new positions.
-    if neighbor == NeighborSearch::UniformGrid {
+    if neighbor != NeighborSearch::Dense {
         build_grid(client, p, pos_out);
     }
     sph_force_pass(
@@ -2695,12 +2750,13 @@ pub(super) fn sph_tick(
     } = params;
     let num = p.num;
     let wgs = num.div_ceil(dim as usize) as u32;
-    // Cell-order sort (grid path): after every grid build the particle data is gathered
-    // into cell order (`grid_reorder`), so the neighbor passes read coalesced memory.
-    // The sorted data lands back in the substep's INPUT parity (free once the integrate
-    // has consumed it), so the parity stays fixed across the tick. With delta-SPH on,
+    // Cell-order sort (grid path, `UniformGridSorted` only — `UniformGrid` keeps the
+    // unsorted buffers): after every grid build the particle data is gathered into cell
+    // order (`grid_reorder`), so the neighbor passes read coalesced memory. The sorted
+    // data lands back in the substep's INPUT parity (free once the integrate has
+    // consumed it), so the parity stays fixed across the tick. With delta-SPH on,
     // `rho_prev` is permuted along (gathered into `rho_prev_tmp`, then swapped).
-    let sort = neighbor == NeighborSearch::UniformGrid;
+    let sort = neighbor == NeighborSearch::UniformGridSorted;
     let with_rho = diffusion > 0.0_f32;
 
     // Priming: the very first tick (or after an append/runtime parameter change —
@@ -2718,7 +2774,7 @@ pub(super) fn sph_tick(
             build_grid(client, p, &pc);
             reorder_particles(client, p, &pc, &vc, &po, &vo, with_rho);
             p.current_is_b = !p.current_is_b;
-        } else if neighbor == NeighborSearch::UniformGrid {
+        } else if neighbor != NeighborSearch::Dense {
             build_grid(client, p, if p.current_is_b { &p.pos_b } else { &p.pos_a });
         }
         let (pos_in, vel_in, state, acc) = if p.current_is_b {
@@ -2796,7 +2852,7 @@ pub(super) fn sph_tick(
                     p.terrain_x,
                     p.terrain_y,
                     num,
-                    boundary as u32,
+                    boundary,
                 );
             } else {
                 integrate_half_finish::launch_unchecked::<f32>(
@@ -2821,17 +2877,23 @@ pub(super) fn sph_tick(
                     p.terrain_x,
                     p.terrain_y,
                     num,
-                    boundary as u32,
+                    boundary,
                 );
             }
         }
-        // (c) Grid at the new positions, then the cell-order sort back into the input
-        //     parity: the evaluation (and the next substep) runs on the sorted copy.
+        // (c) Grid at the new positions; on the sorted path the particle data is then
+        //     gathered into cell order (`grid_reorder`) back into the input parity, and
+        //     the evaluation (and the next substep) runs on the sorted copy. On the
+        //     unsorted grid path the grid is rebuilt per substep and the evaluation runs
+        //     on the freshly integrated output parity (like `sph_substep`).
         let (pos_e, vel_e) = if sort {
             build_grid(client, p, pos_out);
             reorder_particles(client, p, pos_out, vel_out, pos_in, vel_in, with_rho);
             (pos_in, vel_in)
         } else {
+            if neighbor != NeighborSearch::Dense {
+                build_grid(client, p, pos_out);
+            }
             (pos_out, vel_out)
         };
         // (d) Density + pressure at the new positions (fresh `state`, `press_cache`).
