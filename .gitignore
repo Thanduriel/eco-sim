@@ -5,4 +5,5 @@ ignored
 *.log
 *.ggb
 *.pdf
+.zed
 AGENTS.md

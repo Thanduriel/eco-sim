@@ -28,6 +28,27 @@ pub struct GpuContext {
     pub client: Client,
 }
 
+/// Pins `client` to ONE cubecl stream (the creating thread's), whichever thread uses it.
+///
+/// cubecl's default policy gives every OS thread its own stream, but Bevy runs each
+/// system on whichever worker thread is free, so the sim tick (`run_water`), the stream
+/// brush (`append_particles`, `Update`) and the diffusion each submitted on a random
+/// stream per frame — and cubecl orders a stream only against the stream that OWNS
+/// (allocated) a buffer, not against the stream that last wrote it. The brush's spawn
+/// data then sat unsubmitted while the next tick (another stream) read and cell-sorted
+/// those slots: new particles were read as zeros (spawned in the map corner and flung
+/// out by the contact push) and the late write teleported whichever particle the sort
+/// had moved into the slot. All of the app's GPU work shares buffers and wants one
+/// in-order queue anyway. Scoped to the client (`set_stream`), NOT the process-wide
+/// `StreamPolicy::Single`: that also funnels unrelated clients (the tests' shared CPU
+/// runtime, used from many test threads at once) into one stream, which corrupted
+/// parallel CPU tests. Pinned by `cross_thread_append_lands_before_next_tick`.
+pub fn pin_to_one_stream(client: &mut Client) {
+    // SAFETY: cubecl reserves `set_stream` for its own projects because a pinned client
+    // shared across threads serializes them onto one stream — exactly the intent here.
+    unsafe { client.set_stream(cubecl_environment::stream::StreamId::current()) };
+}
+
 /// Registers the cubecl wgpu runtime on Bevy's device. Must run after the renderer is
 /// initialized (the `RenderDevice`/`RenderQueue`/`RenderAdapter` main-world resources
 /// exist once [`bevy::render::RenderPlugin`] is finished).
@@ -47,7 +68,8 @@ pub fn setup_gpu_context(
     };
     let device =
         cubecl::wgpu::init_device(setup, cubecl::wgpu::RuntimeOptions::default());
-    let client = cubecl::Device::from(device).client();
+    let mut client = cubecl::Device::from(device).client();
+    pin_to_one_stream(&mut client);
     commands.insert_resource(GpuContext { client });
 }
 

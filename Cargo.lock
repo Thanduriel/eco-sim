@@ -3700,6 +3700,7 @@ dependencies = [
  "bevy_prng",
  "bevy_rand",
  "cubecl",
+ "cubecl-environment",
  "egui-probe",
  "glam",
  "noise",

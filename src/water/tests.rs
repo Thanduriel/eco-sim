@@ -23,8 +23,15 @@
     /// GPU test coverage is the default on this machine and catches backend-specific
     /// divergences (fast-math, atomics, memory model).
     fn test_gpu_client() -> Option<Client> {
-        let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        // No `InstanceFlags::DEBUG`: it enables VK_EXT_debug_utils, and wgpu then labels
+        // every command buffer via `vkSetDebugUtilsObjectNameEXT` — an instance-level
+        // call the Vulkan loader routes through its GLOBAL device lookup
+        // (`loader_get_icd_and_device`), which races with the other tests creating and
+        // destroying their own instances in parallel: intermittent SIGSEGV inside
+        // libvulkan (observed ~1 in 3 parallel runs, never with --test-threads=1).
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.flags.remove(wgpu::InstanceFlags::DEBUG);
+        let instance = wgpu::Instance::new(desc);
         let adapter = bevy::tasks::block_on(instance.request_adapter(
             &wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
@@ -67,7 +74,10 @@
         let dev =
             cubecl::wgpu::try_init_device(setup, cubecl::wgpu::RuntimeOptions::default())
                 .ok()?;
-        Some(cubecl::Device::from(dev).client())
+        let mut client = cubecl::Device::from(dev).client();
+        // One stream regardless of the calling thread, like the app (`gpu::setup_gpu_context`).
+        crate::gpu::pin_to_one_stream(&mut client);
+        Some(client)
     }
 
     /// Storage-binding regression probe (see `test_gpu_client`'s limits comment): nine
@@ -279,6 +289,7 @@
                 state_a: self.state.clone(),
                 state_b: self.state.clone(),
                 rho_prev: self.rho_prev.clone(),
+                rho_prev_tmp: self.rho_prev.clone(),
                 acc_a: self.acc.clone(),
                 acc_b: self.acc.clone(),
                 // Separate buffer from `acc`: `xsph_pass` reads acc and writes the delta
@@ -302,6 +313,7 @@
                 cells_y: 1,
                 cells_z: 1,
                 cell_inv: 1.0,
+                grid_y0: 0.0,
                 splat_counts: self.grid_scan.clone(),
                 splat: self.grid_scan.clone(),
                 surface_max: self.grid_scan.clone(),
@@ -1131,6 +1143,7 @@
             state_a: pos_h.clone(),
             state_b: pos_h.clone(),
             rho_prev: pos_h.clone(),
+            rho_prev_tmp: pos_h.clone(),
             acc_a: pos_h.clone(),
             acc_b: pos_h.clone(),
             xsph_delta: pos_h.clone(),
@@ -1147,6 +1160,7 @@
             cells_y: cells.1,
             cells_z: cells.2,
             cell_inv,
+            grid_y0: 0.0,
             splat_counts: pos_h.clone(),
             splat: pos_h.clone(),
             surface_max: pos_h.clone(),
@@ -1255,6 +1269,7 @@
             state_a: alloc(capacity * 4),
             state_b: alloc(capacity * 4),
             rho_prev: alloc(capacity * 4),
+            rho_prev_tmp: alloc(capacity * 4),
             acc_a: alloc(capacity * 4),
             acc_b: alloc(capacity * 4),
             xsph_delta: alloc(capacity * 4),
@@ -1271,6 +1286,7 @@
             cells_y: cells.1,
             cells_z: cells.2,
             cell_inv,
+            grid_y0: 0.0,
             splat_counts: alloc_u(1),
             splat: alloc(1),
             surface_max: alloc_u(1),
@@ -1421,6 +1437,7 @@
             state_a: state.clone(),
             state_b: alloc(pos.len()),
             rho_prev,
+            rho_prev_tmp: alloc(pos.len()),
             acc_a: acc.clone(),
             acc_b: alloc(pos.len()),
             xsph_delta: alloc(pos.len()),
@@ -1437,6 +1454,7 @@
             cells_y: cells.1,
             cells_z: cells.2,
             cell_inv,
+            grid_y0: 0.0,
             splat_counts: alloc_u(1),
             splat: alloc(1),
             surface_max: alloc_u(1),
@@ -1619,6 +1637,7 @@
                 state_a: state.clone(),
                 state_b: alloc(pos.len()),
                 rho_prev,
+                rho_prev_tmp: alloc(pos.len()),
                 acc_a: acc.clone(),
                 acc_b: alloc(pos.len()),
                 xsph_delta: alloc(pos.len()),
@@ -1635,6 +1654,7 @@
                 cells_y,
                 cells_z,
                 cell_inv: 1.0 / cell_size,
+                grid_y0: 0.0,
                 splat_counts: alloc_u(256 * 256),
                 splat: alloc(256 * 256 * 4),
                 surface_max: alloc_u(256 * 256),
@@ -1916,6 +1936,7 @@
                 state_a: state.clone(),
                 state_b: alloc(pos.len()),
                 rho_prev,
+                rho_prev_tmp: alloc(pos.len()),
                 acc_a: acc.clone(),
                 acc_b: alloc(pos.len()),
                 xsph_delta: alloc(pos.len()),
@@ -1932,6 +1953,7 @@
                 cells_y,
                 cells_z,
                 cell_inv: 1.0 / cell,
+                grid_y0: 0.0,
                 splat_counts: alloc_u(256 * 256),
                 splat: alloc(256 * 256 * 4),
                 surface_max: alloc_u(256 * 256),
@@ -2093,6 +2115,7 @@
             vel_a: ch.clone(), vel_b: ch.clone(),
             state_a: ch.clone(), state_b: ch.clone(),
             rho_prev: ch.clone(),
+            rho_prev_tmp: ch.clone(),
             acc_a: ch.clone(), acc_b: ch.clone(),
             terrain: ch.clone(), terrain_x: 1, terrain_y: 1,
             grid_counts: ch.clone(),
@@ -2104,6 +2127,7 @@
             press_cache: ch.clone(),
             cells_x: cells, cells_y: 1, cells_z: 1,
             cell_inv: 1.0,
+            grid_y0: 0.0,
             splat_counts: ch.clone(), splat: ch.clone(),
             surface_max: ch.clone(), surface: ch.clone(),
             surface_tension: ch.clone(),
@@ -2226,6 +2250,7 @@
                 state_a: st.clone(),
                 state_b: alloc(state.len()),
                 rho_prev: rp,
+                rho_prev_tmp: alloc(state.len()),
                 acc_a: acc.clone(),
                 acc_b: alloc(state.len()),
                 xsph_delta: alloc(state.len()),
@@ -2242,6 +2267,7 @@
                 cells_y: cells.1,
                 cells_z: cells.2,
                 cell_inv,
+                grid_y0: 0.0,
                 splat_counts: alloc_u(1),
                 splat: alloc(1),
                 surface_max: alloc_u(1),
@@ -2348,8 +2374,13 @@
         // Production-shaped grid: cell size = 2h, full 64 m horizontal extent, vertical
         // extent capped at max_particle_height + 2h like `setup_water`.
         let cell_size = 2.0 * s * wp.smoothing_ratio;
+        // PROFILE_SUNKEN=1: lower terrain AND blob by 5 m, so the water sits below
+        // y = 0 like the in-app valley pools (terrain valleys reach ~-2.5 m). The grid
+        // origin follows the terrain minimum like `setup_water`.
+        let sunken = if std::env::var("PROFILE_SUNKEN").is_ok_and(|v| v == "1") { 5.0f32 } else { 0.0 };
+        let grid_y0 = -2.5 - sunken - cell_size;
         let cells_x = (crate::domain::SIZE_F32.x / cell_size).ceil() as usize;
-        let cells_y = ((wp.max_particle_height + cell_size) / cell_size).ceil() as usize;
+        let cells_y = ((wp.max_particle_height - grid_y0 + cell_size) / cell_size).ceil() as usize;
         let cells_z = (crate::domain::SIZE_F32.y / cell_size).ceil() as usize;
         let cells = cells_x * cells_y * cells_z;
         let cell_inv = 1.0 / cell_size;
@@ -2403,6 +2434,11 @@
             sum / iters as f64
         }
 
+        if sunken > 0.0 {
+            for t in terrain.iter_mut() {
+                *t -= sunken;
+            }
+        }
         let mut summary = String::new();
         for (label, nx, ny, nz) in configs {
             let num = nx * ny * nz;
@@ -2411,9 +2447,23 @@
                 for z in 0..nz {
                     for x in 0..nx {
                         posv.push(32.0 - (nx as f32 * s) * 0.5 + x as f32 * s);
-                        posv.push(3.0 + y as f32 * s);
+                        posv.push(3.0 + y as f32 * s - sunken);
                         posv.push(32.0 - (nz as f32 * s) * 0.5 + z as f32 * s);
                         posv.push(0.0);
+                    }
+                }
+            }
+            // PROFILE_SHUFFLE=1: randomly permute the particle order. The lattice spawn
+            // order is artificially memory-coherent; after minutes of mixing (and with
+            // the random stream pour) the in-app buffer order is effectively random,
+            // which is the realistic case for the neighbor passes' gather pattern.
+            if std::env::var("PROFILE_SHUFFLE").is_ok_and(|v| v == "1") {
+                let mut rng = 0x9e3779b9u32;
+                for i in (1..num).rev() {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let j = (rng as usize) % (i + 1);
+                    for c in 0..4 {
+                        posv.swap(i * 4 + c, j * 4 + c);
                     }
                 }
             }
@@ -2451,6 +2501,7 @@
                 state_a: state_h.clone(),
                 state_b: state_h.clone(),
                 rho_prev: rho_prev_h.clone(),
+                rho_prev_tmp: buf_f(num * 4),
                 acc_a: acc_h.clone(),
                 acc_b: acc_h.clone(),
                 xsph_delta: delta_h.clone(),
@@ -2467,6 +2518,7 @@
                 cells_y,
                 cells_z,
                 cell_inv,
+                grid_y0,
                 splat_counts: splat_counts_h.clone(),
                 splat: splat_h.clone(),
                 surface_max: surf_max_h.clone(),
@@ -2492,7 +2544,7 @@
                     &client, CubeCount::Static(wgs(num), 1, 1), CubeDim::new_1d(dim),
                     BufferArg::from_raw_parts(pos_h.clone(), num),
                     BufferArg::from_raw_parts(counts_h.clone(), cells),
-                    cell_inv, cells_x, cells_y, cells_z, num,
+                    cell_inv, cells_x, cells_y, cells_z, num, grid_y0,
                 );
                 grid_block_totals::launch_unchecked::<u32>(
                     &client, CubeCount::Static(wgs(nblocks), 1, 1), CubeDim::new_1d(dim),
@@ -2518,7 +2570,7 @@
                     BufferArg::from_raw_parts(scan_h.clone(), cells + 1),
                     BufferArg::from_raw_parts(counts_h.clone(), cells),
                     BufferArg::from_raw_parts(list_h.clone(), num),
-                    cell_inv, cells_x, cells_y, cells_z, num,
+                    cell_inv, cells_x, cells_y, cells_z, num, grid_y0,
                 );
                 compute_density::launch_unchecked::<f32, u32>(
                     &client, CubeCount::Static(wgs(num), 1, 1), CubeDim::new_1d(dim),
@@ -2534,7 +2586,7 @@
                     neighbor as u32, boundary as u32, correction as u32,
                     BufferArg::from_raw_parts(surf_h.clone(), cells_sq),
                     0.0_f32,
-                    splat_cells,
+                    splat_cells, grid_y0,
                 );
                 compute_force::launch_unchecked::<f32, u32>(
                     &client, CubeCount::Static(wgs(num), 1, 1), CubeDim::new_1d(dim),
@@ -2550,7 +2602,7 @@
                     BufferArg::from_raw_parts(surf_h.clone(), cells_sq),
                     0.0_f32,
                     0.0_f32,
-                    splat_cells,
+                    splat_cells, grid_y0,
                 );
                 integrate_half::launch_unchecked::<f32>(
                     &client, CubeCount::Static(wgs(num), 1, 1), CubeDim::new_1d(dim),
@@ -2608,7 +2660,7 @@
                     c, CubeCount::Static(wgs(num), 1, 1), CubeDim::new_1d(dim),
                     BufferArg::from_raw_parts(pos_h.clone(), num),
                     BufferArg::from_raw_parts(counts_h.clone(), cells),
-                    cell_inv, cells_x, cells_y, cells_z, num,
+                    cell_inv, cells_x, cells_y, cells_z, num, grid_y0,
                 );
             });
             let t_bt = bench(&client, ITERS, |c| unsafe {
@@ -2642,7 +2694,7 @@
                     BufferArg::from_raw_parts(scan_h.clone(), cells + 1),
                     BufferArg::from_raw_parts(counts_h.clone(), cells),
                     BufferArg::from_raw_parts(list_h.clone(), num),
-                    cell_inv, cells_x, cells_y, cells_z, num,
+                    cell_inv, cells_x, cells_y, cells_z, num, grid_y0,
                 );
             });
             let t_d = bench(&client, ITERS, |c| unsafe {
@@ -2660,7 +2712,7 @@
                     neighbor as u32, boundary as u32, correction as u32,
                     BufferArg::from_raw_parts(surf_h.clone(), cells_sq),
                     0.0_f32,
-                    splat_cells,
+                    splat_cells, grid_y0,
                 );
             });
             let t_f = bench(&client, ITERS, |c| unsafe {
@@ -2678,7 +2730,7 @@
                     BufferArg::from_raw_parts(surf_h.clone(), cells_sq),
                     0.0_f32,
                     0.0_f32,
-                    splat_cells,
+                    splat_cells, grid_y0,
                 );
             });
             let t_i = bench(&client, ITERS, |c| unsafe {
@@ -2859,7 +2911,9 @@
                     pos.push(cx + x as f32 * spacing + rand() * 0.08);
                     pos.push(1.5 + y as f32 * spacing + rand() * 0.08);
                     pos.push(cz + z as f32 * spacing + rand() * 0.08);
-                    pos.push(0.0);
+                    // w = particle id: the production tick sorts the particles into
+                    // cell order (`grid_reorder`), the id undoes the permutation.
+                    pos.push((pos.len() / 4) as f32);
                     vel.push(rand() * 0.3);
                     vel.push(rand() * 0.3);
                     vel.push(rand() * 0.3);
@@ -2898,6 +2952,7 @@
                 state_a: st.clone(),
                 state_b: alloc(state.len()),
                 rho_prev: rp,
+                rho_prev_tmp: alloc(state.len()),
                 acc_a: acc.clone(),
                 acc_b: alloc(state.len()),
                 xsph_delta: alloc(state.len()),
@@ -2914,6 +2969,7 @@
                 cells_y: cells.1,
                 cells_z: cells.2,
                 cell_inv,
+                grid_y0: 0.0,
                 splat_counts: alloc_u(1),
                 splat: alloc(1),
                 surface_max: alloc_u(1),
@@ -2935,19 +2991,37 @@
                        diffusion: f32,
                        pos_tol: f32,
                        vel_tol: f32| {
-            let rb = client.read_one_unchecked(reference.pos_a.clone());
-            let tb = client.read_one_unchecked(tick.pos_a.clone());
+            let cur = |w: &WaterParticles| {
+                if w.current_is_b {
+                    (w.pos_b.clone(), w.vel_b.clone())
+                } else {
+                    (w.pos_a.clone(), w.vel_a.clone())
+                }
+            };
+            let (rp, rvh) = cur(reference);
+            let (tp, tvh) = cur(tick);
+            let rb = client.read_one_unchecked(rp);
+            let tb = client.read_one_unchecked(tp);
             let r = f32::from_bytes(&rb);
             let t = f32::from_bytes(&tb);
-            let rvb = client.read_one_unchecked(reference.vel_a.clone());
-            let tvb = client.read_one_unchecked(tick.vel_a.clone());
+            let rvb = client.read_one_unchecked(rvh);
+            let tvb = client.read_one_unchecked(tvh);
             let rv = f32::from_bytes(&rvb);
             let tv = f32::from_bytes(&tvb);
             let mut max_pos = 0.0f32;
             let mut max_vel = 0.0f32;
-            for i in 0..num * 4 {
-                max_pos = max_pos.max((r[i] - t[i]).abs());
-                max_vel = max_vel.max((rv[i] - tv[i]).abs());
+            // Undo the tick's cell-order permutation via the id in pos.w (the
+            // reference never sorts: slot == id). Every id must appear exactly once.
+            let mut seen = vec![false; num];
+            for k in 0..num {
+                let id = t[k * 4 + 3] as usize;
+                assert!(id < num && !seen[id], "{label}: id {id} lost/duplicated by the sort");
+                seen[id] = true;
+                assert_eq!(r[id * 4 + 3] as usize, id, "{label}: reference id drifted");
+                for c in 0..3 {
+                    max_pos = max_pos.max((r[id * 4 + c] - t[k * 4 + c]).abs());
+                    max_vel = max_vel.max((rv[id * 4 + c] - tv[k * 4 + c]).abs());
+                }
             }
             println!(
                 "reuse vs reference (diffusion={diffusion}): max|dpos| = {max_pos:e}, max|dvel| = {max_vel:e}"
@@ -3006,6 +3080,164 @@
                 (1e-3_f32, 5e-2_f32)
             };
             compare(label, &reference, &tick, diffusion, pos_tol, vel_tol);
+        }
+    }
+
+    /// The stream brush the way the app runs it: `append_particles` on ANOTHER thread
+    /// than the ticks (Bevy schedules `Update`'s brush and `FixedUpdate`'s `run_water`
+    /// on arbitrary workers). Under cubecl's default per-thread streams the append was
+    /// not ordered before the next tick: the tick read the new slots as zeros (map
+    /// corner) and the late write teleported whichever particle the cell-order sort had
+    /// moved into the slot. Pins `gpu::pin_to_one_stream` + the kernel append:
+    /// every appended id must sit near its spawn point after the next tick, and no
+    /// particle may jump more than a few decimeters in one tick.
+    #[test]
+    fn cross_thread_append_lands_before_next_tick() {
+        let Some(client) = test_gpu_client() else {
+            eprintln!("no GPU adapter; skipped");
+            return;
+        };
+        let spacing = 0.5f32;
+        let h = spacing * 1.3;
+        let cell_inv = 1.0 / (2.0 * h);
+        let cells = (50usize, 7, 50);
+        let n_cells = cells.0 * cells.1 * cells.2;
+        let (nx, ny, nz) = (16usize, 3, 16);
+        let num = nx * ny * nz;
+        let capacity = num + 256;
+        let mut pos = vec![0.0f32; capacity * 4];
+        for k in 0..num {
+            let (x, z, y) = (k % nx, (k / nx) % nz, k / (nx * nz));
+            pos[k * 4] = 26.0 + x as f32 * spacing;
+            pos[k * 4 + 1] = 0.5 + y as f32 * spacing;
+            pos[k * 4 + 2] = 26.0 + z as f32 * spacing;
+            pos[k * 4 + 3] = k as f32;
+        }
+        let mut state = vec![0.0f32; capacity * 4];
+        for k in 0..capacity {
+            state[k * 4] = 1000.0;
+        }
+        let alloc = |n: usize| client.empty(n * core::mem::size_of::<f32>());
+        let alloc_u = |n: usize| client.empty(n * core::mem::size_of::<u32>());
+        let filled = |d: &[f32]| {
+            let hd = alloc(d.len());
+            client.write(&hd, cubecl::bytes::Bytes::from_bytes_vec(f32::as_bytes(d).to_vec()));
+            hd
+        };
+        let zeros = vec![0.0f32; capacity * 4];
+        let tdata = vec![0.0f32];
+        let mut p = WaterParticles {
+            num,
+            capacity,
+            pos_a: filled(&pos),
+            pos_b: filled(&zeros),
+            vel_a: filled(&zeros),
+            vel_b: filled(&zeros),
+            state_a: filled(&state),
+            state_b: filled(&state),
+            rho_prev: filled(&state),
+            rho_prev_tmp: filled(&state),
+            acc_a: filled(&zeros),
+            acc_b: filled(&zeros),
+            xsph_delta: filled(&zeros),
+            press_cache: filled(&zeros),
+            terrain: filled(&tdata),
+            terrain_x: 1,
+            terrain_y: 1,
+            grid_counts: alloc_u(n_cells),
+            grid_scan: alloc_u(n_cells + 1),
+            grid_list: alloc_u(capacity),
+            grid_totals: alloc_u(n_cells.div_ceil(64usize)),
+            grid_offsets: alloc_u(n_cells.div_ceil(64usize) + 1),
+            cells_x: cells.0,
+            cells_y: cells.1,
+            cells_z: cells.2,
+            cell_inv,
+            grid_y0: 0.0,
+            splat_counts: alloc_u(1),
+            splat: alloc(1),
+            surface_max: alloc_u(1),
+            surface: alloc(1),
+            surface_tension: alloc(4),
+            surface_max_full: alloc(1),
+            surface_dil: alloc(1),
+            cells: 1,
+            current_is_b: false,
+            grid_primed: AtomicBool::new(false),
+            eval_current: false,
+        };
+        let sph = SphParams {
+            h,
+            h2: h * h,
+            sigma: 1.0 / (core::f32::consts::PI * h * h * h),
+            mass: 125.0,
+            rho0: 1000.0,
+            rho_min_frac: 1.0,
+            b: 1000.0 * 40.0 * 40.0 / 7.0,
+            gamma: 7.0,
+            alpha: 0.3,
+            speed_of_sound: 40.0,
+            neighbor: NeighborSearch::UniformGrid,
+            domain: 64.0,
+            gravity: 9.81,
+            friction: 3.0,
+            boundary: BoundaryMode::Closed,
+            correction: BoundaryCorrection::Off,
+            xsph: 0.2,
+            cohesion: 0.0,
+            tension: 0.0,
+            cohesion_gate: 0.0,
+            diffusion: 0.0,
+        };
+        let dt = 1.0 / 60.0 / 4.0;
+        let read_cur = |p: &WaterParticles| {
+            let cur = if p.current_is_b { p.pos_b.clone() } else { p.pos_a.clone() };
+            let b = client.read_one_unchecked(cur);
+            f32::from_bytes(&b).to_vec()
+        };
+        // Position by id (the sort permutes slots; pos.w carries the id).
+        let by_id = |t: &[f32], n: usize| {
+            let mut out = vec![glam::Vec3::NAN; n];
+            for k in 0..n {
+                let id = t[k * 4 + 3] as usize;
+                assert!(id < n && out[id].is_nan(), "id {id} lost/duplicated by the sort");
+                out[id] = glam::Vec3::new(t[k * 4], t[k * 4 + 1], t[k * 4 + 2]);
+            }
+            out
+        };
+        for _ in 0..3 {
+            sph_tick(&client, &mut p, sph, dt, 4);
+        }
+        for round in 0..8 {
+            let before = by_id(&read_cur(&p), p.num);
+            // Rest-spaced (no spawn overlap), clear of the settled slab.
+            let batch: Vec<glam::Vec3> = (0..16)
+                .map(|k| {
+                    glam::Vec3::new(
+                        8.0 + (k % 4) as f32 * spacing + round as f32 * 2.5,
+                        4.0,
+                        8.0 + (k / 4) as f32 * spacing,
+                    )
+                })
+                .collect();
+            let start = p.num;
+            std::thread::scope(|sc| {
+                sc.spawn(|| append_particles(&client, &mut p, &batch, 1000.0)).join().unwrap();
+            });
+            sph_tick(&client, &mut p, sph, dt, 4);
+            let after = by_id(&read_cur(&p), p.num);
+            for (k, v) in batch.iter().enumerate() {
+                let q = after[start + k];
+                assert!(
+                    (q - *v).length() < 0.3,
+                    "round {round}: appended id {} spawned at {v} is at {q}",
+                    start + k
+                );
+            }
+            for id in 0..start {
+                let d = (after[id] - before[id]).length();
+                assert!(d < 0.5, "round {round}: id {id} jumped {d} m in one tick ({} -> {})", before[id], after[id]);
+            }
         }
     }
 
@@ -3175,7 +3407,7 @@
                 0, 0, 1,
                 BufferArg::from_raw_parts(alloc(4), 1),
                 0.0_f32,
-                1,
+                1, 0.0_f32,
             );
         }
         // New (cached) force and old (inline) force on the identical state.
@@ -3196,7 +3428,7 @@
                 BufferArg::from_raw_parts(alloc(4), 1),
                 0.0_f32,
                 0.0_f32,
-                1,
+                1, 0.0_f32,
             );
             probe_force_old::launch_unchecked::<f32, u32>(
                 client,

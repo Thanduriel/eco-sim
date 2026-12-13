@@ -204,6 +204,9 @@ pub struct WaterParticles {
     pub state_b: Handle,
     /// Previous pass densities (deterministic input for the delta-SPH diffusion term).
     pub rho_prev: Handle,
+    /// Gather target for `rho_prev` when the cell-order sort runs with delta-SPH on
+    /// (swapped with `rho_prev` after every reorder; unused when diffusion == 0).
+    pub rho_prev_tmp: Handle,
     /// Per-particle acceleration `[ax, ay, az, 0]` (pressure + viscosity only; gravity is
     /// applied by the integrator).
     pub acc_a: Handle,
@@ -236,6 +239,9 @@ pub struct WaterParticles {
     pub cells_y: usize,
     pub cells_z: usize,
     pub cell_inv: f32,
+    /// Grid y origin: y of the bottom cell layer's floor (terrain minimum minus one
+    /// cell, see `setup_water`).
+    pub grid_y0: f32,
     /// Phase 3 surface: per-cell max particle height, encoded as `mm * 1000` in `u32`
     /// (`fetch_max`, integer atomics) ...
     pub surface_max: Handle,
@@ -318,6 +324,9 @@ pub(super) fn grid_count<F: Float + LaunchArg, I: Int + LaunchArg>(
     cy: usize,
     cz: usize,
     num: usize,
+    // Grid y origin (m): pools settle below y = 0, which the old 0-origin grid
+    // clamped into ONE cell layer (+40-60% tick cost for sunken water).
+    grid_y0: F,
 ) {
     let i = ABSOLUTE_POS_X as usize;
     if i >= num {
@@ -330,7 +339,7 @@ pub(super) fn grid_count<F: Float + LaunchArg, I: Int + LaunchArg>(
         F::cast_from((cx - 1) as f32),
     );
     let y = clamp(
-        pv.extract(1usize) * cell_inv,
+        (pv.extract(1usize) - grid_y0) * cell_inv,
         F::new(0.0_f32),
         F::cast_from((cy - 1) as f32),
     );
@@ -443,6 +452,9 @@ pub(super) fn grid_scatter<F: Float + LaunchArg, I: Int + LaunchArg>(
     cy: usize,
     cz: usize,
     num: usize,
+    // Grid y origin (m): pools settle below y = 0, which the old 0-origin grid
+    // clamped into ONE cell layer (+40-60% tick cost for sunken water).
+    grid_y0: F,
 ) {
     let i = ABSOLUTE_POS_X as usize;
     if i >= num {
@@ -455,7 +467,7 @@ pub(super) fn grid_scatter<F: Float + LaunchArg, I: Int + LaunchArg>(
         F::cast_from((cx - 1) as f32),
     );
     let y = clamp(
-        pv.extract(1usize) * cell_inv,
+        (pv.extract(1usize) - grid_y0) * cell_inv,
         F::new(0.0_f32),
         F::cast_from((cy - 1) as f32),
     );
@@ -477,9 +489,45 @@ pub(super) fn grid_scatter<F: Float + LaunchArg, I: Int + LaunchArg>(
     }
 }
 
+/// Physically reorders the particle data into cell order (counting sort, the permutation
+/// is the scatter's `list`): slot `k` of the destination receives particle `list[k]`.
+/// Afterwards particles that are neighbors in space are neighbors in memory, so the
+/// density/force gathers (`pos[j]`, `vel[j]`, `cache[j]`) coalesce instead of hitting
+/// random addresses — the random-order state the fluid mixes into within minutes
+/// was measured 1.7x (16k) to 12x (147k) slower per tick than lattice order. `list` is
+/// rewritten to the identity (same slot, same thread — no race), so the grid stays valid
+/// for the sorted data. `pos.w` carries the particle's original id (the integrators
+/// pass it through) so tests can undo the permutation. `rho_prev` (delta-SPH input,
+/// stride 4) is gathered only when `with_rho != 0`.
+#[cube(launch_unchecked)]
+pub(super) fn grid_reorder<F: Float + LaunchArg, I: Int + LaunchArg>(
+    pos_src: &[Vector<F, Const<4>>],
+    vel_src: &[Vector<F, Const<4>>],
+    list: &mut [I],
+    pos_dst: &mut [Vector<F, Const<4>>],
+    vel_dst: &mut [Vector<F, Const<4>>],
+    rho_src: &[F],
+    rho_dst: &mut [F],
+    num: usize,
+    with_rho: u32,
+) {
+    let k = ABSOLUTE_POS_X as usize;
+    if k >= num {
+        terminate!();
+    }
+    let j = usize::cast_from(list[k]);
+    pos_dst[k] = pos_src[j];
+    vel_dst[k] = vel_src[j];
+    if with_rho != 0 {
+        rho_dst[k * 4] = rho_src[j * 4];
+    }
+    list[k] = I::cast_from(k);
+}
+
 /// Summation density: `rho_i = m sum_j W(|r_i - r_j|)` plus the Tait pressure stored next
 /// to it in `state` (`[rho, p, 0, 0]`). `use_grid=0` scans all particles (used by the
-/// CPU-runtime tests); `use_grid=1` iterates the 3x3x3 cell neighborhood.
+/// CPU-runtime tests); `use_grid=1` iterates the 3x3x3 cell neighborhood; `use_grid=2`
+/// does the same on cell-sorted data (`grid_reorder`), reading slot `k` directly.
 #[cube(launch_unchecked)]
 pub(super) fn compute_density<F: Float + LaunchArg, I: Int + LaunchArg>(
     pos: &[Vector<F, Const<4>>],
@@ -518,6 +566,9 @@ pub(super) fn compute_density<F: Float + LaunchArg, I: Int + LaunchArg>(
     surf: &[Vector<F, Const<4>>],
     curv_thresh: F,
     surf_cells: usize,
+    // Grid y origin (m): pools settle below y = 0, which the old 0-origin grid
+    // clamped into ONE cell layer (+40-60% tick cost for sunken water).
+    grid_y0: F,
 ) {
     let i = ABSOLUTE_POS_X as usize;
     if i >= num {
@@ -622,7 +673,7 @@ pub(super) fn compute_density<F: Float + LaunchArg, I: Int + LaunchArg>(
             F::cast_from((cx - 1) as f32),
         );
         let y = clamp(
-            yi * cell_inv,
+            (yi - grid_y0) * cell_inv,
             F::new(0.0_f32),
             F::cast_from((cy - 1) as f32),
         );
@@ -637,18 +688,23 @@ pub(super) fn compute_density<F: Float + LaunchArg, I: Int + LaunchArg>(
 
         for cdz in 0..3i32 {
             for cdy in 0..3i32 {
-                for cdx in 0..3i32 {
-                    let nc = icx + (cdx - 1);
+                {
                     let nr = icy + (cdy - 1);
                     let nh = icz + (cdz - 1);
-                    if nc >= 0 && nc < cx as i32 && nr >= 0 && nr < cy as i32
-                        && nh >= 0 && nh < cz as i32
-                    {
-                        let cell = nc as usize + cx * (nr as usize + cy * nh as usize);
-                        let r_start = usize::cast_from(scan[cell]);
-                        let r_end = usize::cast_from(scan[cell + 1]);
+                    if nr >= 0 && nr < cy as i32 && nh >= 0 && nh < cz as i32 {
+                        // Row merge: the x-adjacent cells (icx-1..=icx+1, clamped) of a
+                        // row are consecutive cell ids, so their particles form ONE
+                        // contiguous range of the cell-ordered list — 9 range loops
+                        // instead of 27, in the identical iteration order.
+                        let x_lo = if icx > 0 { icx - 1 } else { 0i32 };
+                        let x_hi = if icx + 1 < cx as i32 { icx + 1 } else { cx as i32 - 1 };
+                        let row = cx * (nr as usize + cy * nh as usize);
+                        let r_start = usize::cast_from(scan[row + x_lo as usize]);
+                        let r_end = usize::cast_from(scan[row + x_hi as usize + 1]);
                         for k in r_start..r_end {
-                            let j = usize::cast_from(list[k]);
+                            // Sorted data (use_grid == 2, see `grid_reorder`): list is
+                            // the identity, skip the indirection load.
+                            let j = if use_grid == 2 { k } else { usize::cast_from(list[k]) };
                             {
                                 let pvj = pos[j];
                                 let dx = xi - pvj.extract(0usize);
@@ -1053,6 +1109,9 @@ pub(super) fn compute_force<F: Float + LaunchArg, I: Int + LaunchArg>(
     tension: F,
     curv_thresh: F,
     surf_cells: usize,
+    // Grid y origin (m): pools settle below y = 0, which the old 0-origin grid
+    // clamped into ONE cell layer (+40-60% tick cost for sunken water).
+    grid_y0: F,
 ) {
     let i = ABSOLUTE_POS_X as usize;
     if i >= num {
@@ -1198,14 +1257,14 @@ pub(super) fn compute_force<F: Float + LaunchArg, I: Int + LaunchArg>(
         }
         }
     }
-    if use_grid == 1 {
+    if use_grid != 0 {
         let x = clamp(
             xi * cell_inv,
             F::new(0.0_f32),
             F::cast_from((cx - 1) as f32),
         );
         let y = clamp(
-            yi * cell_inv,
+            (yi - grid_y0) * cell_inv,
             F::new(0.0_f32),
             F::cast_from((cy - 1) as f32),
         );
@@ -1220,18 +1279,23 @@ pub(super) fn compute_force<F: Float + LaunchArg, I: Int + LaunchArg>(
 
         for cdz in 0..3i32 {
             for cdy in 0..3i32 {
-                for cdx in 0..3i32 {
-                    let nc = icx + (cdx - 1);
+                {
                     let nr = icy + (cdy - 1);
                     let nh = icz + (cdz - 1);
-                    if nc >= 0 && nc < cx as i32 && nr >= 0 && nr < cy as i32
-                        && nh >= 0 && nh < cz as i32
-                    {
-                        let cell = nc as usize + cx * (nr as usize + cy * nh as usize);
-                        let r_start = usize::cast_from(scan[cell]);
-                        let r_end = usize::cast_from(scan[cell + 1]);
+                    if nr >= 0 && nr < cy as i32 && nh >= 0 && nh < cz as i32 {
+                        // Row merge: the x-adjacent cells (icx-1..=icx+1, clamped) of a
+                        // row are consecutive cell ids, so their particles form ONE
+                        // contiguous range of the cell-ordered list — 9 range loops
+                        // instead of 27, in the identical iteration order.
+                        let x_lo = if icx > 0 { icx - 1 } else { 0i32 };
+                        let x_hi = if icx + 1 < cx as i32 { icx + 1 } else { cx as i32 - 1 };
+                        let row = cx * (nr as usize + cy * nh as usize);
+                        let r_start = usize::cast_from(scan[row + x_lo as usize]);
+                        let r_end = usize::cast_from(scan[row + x_hi as usize + 1]);
                         for k in r_start..r_end {
-                            let j = usize::cast_from(list[k]);
+                            // Sorted data (use_grid == 2, see `grid_reorder`): list is
+                            // the identity, skip the indirection load.
+                            let j = if use_grid == 2 { k } else { usize::cast_from(list[k]) };
                             if j != i {
                                 let pvj = pos[j];
                                 let dx = xi - pvj.extract(0usize);
@@ -1534,7 +1598,8 @@ pub(super) fn integrate_half<F: Float + LaunchArg>(
     po.insert(0usize, x);
     po.insert(1usize, y);
     po.insert(2usize, z);
-    po.insert(3usize, F::new(0.0_f32));
+    // w = particle id (carried through the cell-order sort, see `grid_reorder`).
+    po.insert(3usize, pi.extract(3usize));
     pos_out[i] = po;
     let mut vh = Vector::<F, Const<4>>::empty();
     vh.insert(0usize, vx);
@@ -1772,7 +1837,8 @@ pub(super) fn integrate_half_finish<F: Float + LaunchArg>(
     po.insert(0usize, x);
     po.insert(1usize, y);
     po.insert(2usize, z);
-    po.insert(3usize, F::new(0.0_f32));
+    // w = particle id (carried through the cell-order sort, see `grid_reorder`).
+    po.insert(3usize, pi.extract(3usize));
     pos_out[i] = po;
     let mut vh = Vector::<F, Const<4>>::empty();
     vh.insert(0usize, vx);
@@ -2206,7 +2272,7 @@ pub(super) fn build_grid(client: &Client, p: &WaterParticles, pos: &Handle) {
             p.cells_x,
             p.cells_y,
             p.cells_z,
-            p.num,
+            p.num, p.grid_y0,
         );
         // Hierarchical parallel prefix: the old single-threaded `grid_prefix` ran a
         // 17,500-element serial dependency chain (~6-9 ms per build, 8 builds per tick
@@ -2263,8 +2329,96 @@ pub(super) fn build_grid(client: &Client, p: &WaterParticles, pos: &Handle) {
             p.cells_x,
             p.cells_y,
             p.cells_z,
-            p.num,
+            p.num, p.grid_y0,
         );
+    }
+}
+
+/// Initializes appended particles `[start, start + n)` in every per-particle buffer
+/// (both ping-pong halves) from a freshly uploaded `src` (xyz = position, w = id).
+/// One upload + one launch instead of eleven host sub-range writes; it is ordered
+/// against the sim kernels like any other launch (the app runs all cubecl work on ONE
+/// stream — see `gpu::pin_to_one_stream` for the cross-thread race that made
+/// brush particles spawn in the map corner).
+#[cube(launch_unchecked)]
+pub(super) fn append_init<F: Float + LaunchArg>(
+    src: &[Vector<F, Const<4>>],
+    pos_a: &mut [Vector<F, Const<4>>],
+    pos_b: &mut [Vector<F, Const<4>>],
+    vel_a: &mut [Vector<F, Const<4>>],
+    vel_b: &mut [Vector<F, Const<4>>],
+    state_a: &mut [Vector<F, Const<4>>],
+    state_b: &mut [Vector<F, Const<4>>],
+    rho_prev: &mut [Vector<F, Const<4>>],
+    acc_a: &mut [Vector<F, Const<4>>],
+    acc_b: &mut [Vector<F, Const<4>>],
+    xsph_delta: &mut [Vector<F, Const<4>>],
+    press_cache: &mut [Vector<F, Const<4>>],
+    start: usize,
+    n: usize,
+    rho0: F,
+) {
+    let k = ABSOLUTE_POS_X as usize;
+    if k >= n {
+        terminate!();
+    }
+    let i = start + k;
+    let pv = src[k];
+    let mut zero = Vector::<F, Const<4>>::empty();
+    zero.insert(0usize, F::new(0.0_f32));
+    zero.insert(1usize, F::new(0.0_f32));
+    zero.insert(2usize, F::new(0.0_f32));
+    zero.insert(3usize, F::new(0.0_f32));
+    // Rest density: the first `compute_density` pass rewrites `state` entirely, but
+    // `rho_prev` is read as the delta-SPH denominator before its first overwrite.
+    let mut st = zero;
+    st.insert(0usize, rho0);
+    pos_a[i] = pv;
+    pos_b[i] = pv;
+    vel_a[i] = zero;
+    vel_b[i] = zero;
+    state_a[i] = st;
+    state_b[i] = st;
+    rho_prev[i] = st;
+    acc_a[i] = zero;
+    acc_b[i] = zero;
+    xsph_delta[i] = zero;
+    press_cache[i] = zero;
+}
+
+/// Gathers the particle data into cell order using the grid just built on `pos_src`
+/// (see [`grid_reorder`]); `list` becomes the identity. With `with_rho` the delta-SPH
+/// `rho_prev` is permuted too (gathered into `rho_prev_tmp`, then the two are swapped).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn reorder_particles(
+    client: &Client,
+    p: &mut WaterParticles,
+    pos_src: &Handle,
+    vel_src: &Handle,
+    pos_dst: &Handle,
+    vel_dst: &Handle,
+    with_rho: bool,
+) {
+    let dim = LAUNCH_DIM;
+    let num = p.num;
+    unsafe {
+        grid_reorder::launch_unchecked::<f32, u32>(
+            client,
+            CubeCount::Static(num.div_ceil(dim as usize) as u32, 1, 1),
+            CubeDim::new_1d(dim),
+            BufferArg::from_raw_parts(pos_src.clone(), num),
+            BufferArg::from_raw_parts(vel_src.clone(), num),
+            BufferArg::from_raw_parts(p.grid_list.clone(), num),
+            BufferArg::from_raw_parts(pos_dst.clone(), num),
+            BufferArg::from_raw_parts(vel_dst.clone(), num),
+            BufferArg::from_raw_parts(p.rho_prev.clone(), num * 4),
+            BufferArg::from_raw_parts(p.rho_prev_tmp.clone(), num * 4),
+            num,
+            with_rho as u32,
+        );
+    }
+    if with_rho {
+        std::mem::swap(&mut p.rho_prev, &mut p.rho_prev_tmp);
     }
 }
 
@@ -2282,8 +2436,8 @@ pub(super) fn sph_force_pass(
     rho_prev: &Handle,
     params: SphParams,
 ) {
-    launch_density(client, p, pos, state, rho_prev, params);
-    launch_force(client, p, pos, vel, acc, params);
+    launch_density(client, p, pos, state, rho_prev, params, false);
+    launch_force(client, p, pos, vel, acc, params, false);
 }
 
 /// Density + pressure pass at `pos` (writes `state` and `press_cache`).
@@ -2295,6 +2449,7 @@ pub(super) fn launch_density(
     state: &Handle,
     rho_prev: &Handle,
     params: SphParams,
+    sorted: bool,
 ) {
     let SphParams {
         h, h2, sigma, mass, rho0, rho_min_frac, b, gamma, diffusion, cohesion_gate,
@@ -2332,12 +2487,12 @@ pub(super) fn launch_density(
             p.cells_y,
             p.cells_z,
             p.num,
-            neighbor as u32,
+            neighbor as u32 + (sorted && neighbor == NeighborSearch::UniformGrid) as u32,
             boundary as u32,
             correction as u32,
             BufferArg::from_raw_parts(p.surface_tension.clone(), p.cells * p.cells),
             cohesion_gate,
-            p.cells,
+            p.cells, p.grid_y0,
         );
     }
 }
@@ -2352,6 +2507,7 @@ pub(super) fn launch_force(
     vel: &Handle,
     acc: &Handle,
     params: SphParams,
+    sorted: bool,
 ) {
     let SphParams {
         h, h2, sigma, mass, alpha, speed_of_sound, xsph, cohesion, tension, cohesion_gate,
@@ -2386,12 +2542,12 @@ pub(super) fn launch_force(
             p.cells_y,
             p.cells_z,
             p.num,
-            neighbor as u32,
+            neighbor as u32 + (sorted && neighbor == NeighborSearch::UniformGrid) as u32,
             boundary as u32,
             BufferArg::from_raw_parts(p.surface_tension.clone(), p.cells * p.cells),
             tension,
             cohesion_gate,
-            p.cells,
+            p.cells, p.grid_y0,
         );
     }
 }
@@ -2539,12 +2695,30 @@ pub(super) fn sph_tick(
     } = params;
     let num = p.num;
     let wgs = num.div_ceil(dim as usize) as u32;
+    // Cell-order sort (grid path): after every grid build the particle data is gathered
+    // into cell order (`grid_reorder`), so the neighbor passes read coalesced memory.
+    // The sorted data lands back in the substep's INPUT parity (free once the integrate
+    // has consumed it), so the parity stays fixed across the tick. With delta-SPH on,
+    // `rho_prev` is permuted along (gathered into `rho_prev_tmp`, then swapped).
+    let sort = neighbor == NeighborSearch::UniformGrid;
+    let with_rho = diffusion > 0.0_f32;
 
     // Priming: the very first tick (or after an append/runtime parameter change —
     // `eval_current` is false then) has no evaluation at the current positions. Run the
     // full sequence once so the first substep's force-only evaluation can reuse it.
     if !p.eval_current {
-        if neighbor == NeighborSearch::UniformGrid {
+        if sort {
+            // Grid at the current positions, then sort them into cell order (into the
+            // other parity, which becomes current).
+            let (pc, vc, po, vo) = if p.current_is_b {
+                (p.pos_b.clone(), p.vel_b.clone(), p.pos_a.clone(), p.vel_a.clone())
+            } else {
+                (p.pos_a.clone(), p.vel_a.clone(), p.pos_b.clone(), p.vel_b.clone())
+            };
+            build_grid(client, p, &pc);
+            reorder_particles(client, p, &pc, &vc, &po, &vo, with_rho);
+            p.current_is_b = !p.current_is_b;
+        } else if neighbor == NeighborSearch::UniformGrid {
             build_grid(client, p, if p.current_is_b { &p.pos_b } else { &p.pos_a });
         }
         let (pos_in, vel_in, state, acc) = if p.current_is_b {
@@ -2552,8 +2726,8 @@ pub(super) fn sph_tick(
         } else {
             (&p.pos_a, &p.vel_a, &p.state_b, &p.acc_b)
         };
-        launch_density(client, p, pos_in, state, &p.rho_prev, params);
-        launch_force(client, p, pos_in, vel_in, acc, params);
+        launch_density(client, p, pos_in, state, &p.rho_prev, params, sort);
+        launch_force(client, p, pos_in, vel_in, acc, params, sort);
         p.eval_current = true;
     }
 
@@ -2562,17 +2736,19 @@ pub(super) fn sph_tick(
     // evaluation's acceleration (evaluated at the same positions with the previous
     // half-kicked velocity — standard velocity-Verlet). `acc_last` tracks it: the
     // priming's acc for the first substep, then the last end-of-step force's acc.
-    let mut acc_last: &Handle = if p.current_is_b { &p.acc_a } else { &p.acc_b };
+    let mut acc_last: Handle = if p.current_is_b { p.acc_a.clone() } else { p.acc_b.clone() };
     // The previous substep's density (staged into `rho_prev` by the fused kernel —
     // the delta-SPH copy; dead when diffusion == 0, where the loads are guarded). Only
     // read by k >= 1 fused integrates, after the priming/first density wrote it.
-    let mut state_prev: &Handle = if p.current_is_b { &p.state_b } else { &p.state_a };
+    let mut state_prev: Handle = if p.current_is_b { p.state_b.clone() } else { p.state_a.clone() };
     for k in 0..substeps {
         let (pos_in, vel_in, pos_out, vel_out, state, acc) = if use_b {
-            (&p.pos_b, &p.vel_b, &p.pos_a, &p.vel_a, &p.state_a, &p.acc_a)
+            (p.pos_b.clone(), p.vel_b.clone(), p.pos_a.clone(), p.vel_a.clone(), p.state_a.clone(), p.acc_a.clone())
         } else {
-            (&p.pos_a, &p.vel_a, &p.pos_b, &p.vel_b, &p.state_b, &p.acc_b)
+            (p.pos_a.clone(), p.vel_a.clone(), p.pos_b.clone(), p.vel_b.clone(), p.state_b.clone(), p.acc_b.clone())
         };
+        let (pos_in, vel_in, pos_out, vel_out, state, acc) =
+            (&pos_in, &vel_in, &pos_out, &vel_out, &state, &acc);
         // Force at the current positions:
         //  * delta-SPH on: the density depends on rho_prev (restaged every substep), so
         //    the full first evaluation is recomputed — bit-identical to sph_substep.
@@ -2583,11 +2759,11 @@ pub(super) fn sph_tick(
         //    artificial-viscosity and XSPH terms see a one-substep-old velocity (the
         //    standard VV trade-off, validated by the analytic battery).
         let acc_use = if diffusion > 0.0_f32 {
-            launch_density(client, p, pos_in, state, &p.rho_prev, params);
-            launch_force(client, p, pos_in, vel_in, acc, params);
-            acc
+            launch_density(client, p, pos_in, state, &p.rho_prev, params, sort);
+            launch_force(client, p, pos_in, vel_in, acc, params, sort);
+            acc.clone()
         } else {
-            acc_last
+            acc_last.clone()
         };
         // (b) Half integration + boundary contact -> `pos_out` / `vel_out` (v^{n+1/2}).
         //  * delta-SPH on: plain half-kick (the full-recompute scheme; folding would use
@@ -2649,14 +2825,19 @@ pub(super) fn sph_tick(
                 );
             }
         }
-        // (c) Grid at the new positions.
-        if neighbor == NeighborSearch::UniformGrid {
+        // (c) Grid at the new positions, then the cell-order sort back into the input
+        //     parity: the evaluation (and the next substep) runs on the sorted copy.
+        let (pos_e, vel_e) = if sort {
             build_grid(client, p, pos_out);
-        }
+            reorder_particles(client, p, pos_out, vel_out, pos_in, vel_in, with_rho);
+            (pos_in, vel_in)
+        } else {
+            (pos_out, vel_out)
+        };
         // (d) Density + pressure at the new positions (fresh `state`, `press_cache`).
-        launch_density(client, p, pos_out, state, &p.rho_prev, params);
+        launch_density(client, p, pos_e, state, &p.rho_prev, params, sort);
         // (e) Force at (x^{n+1}, v^{n+1/2}).
-        launch_force(client, p, pos_out, vel_out, acc, params);
+        launch_force(client, p, pos_e, vel_e, acc, params, sort);
         // (f) Finish the Verlet step (and stage rho_prev for delta-SPH when enabled).
         //  * delta-SPH on: every substep (needs this substep's END force and density).
         //  * delta-SPH off: ONLY the last substep — the earlier finishes fold into the
@@ -2667,7 +2848,7 @@ pub(super) fn sph_tick(
                     client,
                     CubeCount::Static(wgs, 1, 1),
                     CubeDim::new_1d(dim),
-                    BufferArg::from_raw_parts(vel_out.clone(), num),
+                    BufferArg::from_raw_parts(vel_e.clone(), num),
                     BufferArg::from_raw_parts(acc.clone(), num),
                     BufferArg::from_raw_parts(state.clone(), num),
                     BufferArg::from_raw_parts(p.rho_prev.clone(), num * 4),
@@ -2680,7 +2861,7 @@ pub(super) fn sph_tick(
                     client,
                     CubeCount::Static(wgs, 1, 1),
                     CubeDim::new_1d(dim),
-                    BufferArg::from_raw_parts(vel_out.clone(), num),
+                    BufferArg::from_raw_parts(vel_e.clone(), num),
                     BufferArg::from_raw_parts(acc.clone(), num),
                     dt,
                     gravity,
@@ -2688,12 +2869,15 @@ pub(super) fn sph_tick(
                 );
             }
         }
-        use_b = !use_b;
+        // Sorted: the evaluation ran in the input parity, which stays current.
+        if !sort {
+            use_b = !use_b;
+        }
         // The end-of-step force just wrote `acc` (this substep's parity): the next
         // substep's half-step reuses it (positions match, velocity one half-step stale
         // in the dissipative terms only).
-        acc_last = acc;
-        state_prev = state;
+        acc_last = acc.clone();
+        state_prev = state.clone();
     }
     p.current_is_b = use_b;
     // The last evaluation ran at the current positions: tile the next tick's reuse on it.
@@ -2753,7 +2937,8 @@ pub fn setup_water(
                 pos.push(cx - sx / 2.0 + x as f32 * s);
                 pos.push(base_y + y as f32 * s);
                 pos.push(cz - sz / 2.0 + z as f32 * s);
-                pos.push(0.0);
+                // w = particle id (carried through the cell-order sort).
+                pos.push((pos.len() / 4) as f32);
             }
         }
     }
@@ -2769,6 +2954,7 @@ pub fn setup_water(
     let state_a = client.empty(per_particle);
     let state_b = client.empty(per_particle);
     let rho_prev = client.empty(per_particle);
+    let rho_prev_tmp = client.empty(per_particle);
     let acc_a = client.empty(per_particle);
     let acc_b = client.empty(per_particle);
     let xsph_delta = client.empty(per_particle);
@@ -2791,8 +2977,13 @@ pub fn setup_water(
     // a full-height grid) while the zero/count/scan kernels all scale with the cell
     // count — a full 64 m tall grid at small h is ~970k cells, ~7x the needed budget.
     let cell_size = 2.0 * s * params.smoothing_ratio;
+    // The grid's floor is the terrain minimum (one cell of margin for the contact
+    // stand-off): water settles in valleys below y = 0, and a 0-origin grid clamps all
+    // of it into a single cell layer (measured +40-60% tick cost for sunken pools).
+    let terrain_min = terrain.height_map.buffer.iter().copied().fold(f32::INFINITY, f32::min);
+    let grid_y0 = terrain_min.min(0.0) - cell_size;
     let cells_x = (crate::domain::SIZE_F32.x / cell_size).ceil() as usize;
-    let cells_y = ((params.max_particle_height + cell_size) / cell_size).ceil() as usize;
+    let cells_y = ((params.max_particle_height - grid_y0 + cell_size) / cell_size).ceil() as usize;
     let cells_z = (crate::domain::SIZE_F32.y / cell_size).ceil() as usize;
     let cells = cells_x * cells_y * cells_z;
     let grid_counts = client.empty(cells * core::mem::size_of::<u32>());
@@ -2861,6 +3052,7 @@ pub fn setup_water(
         state_a,
         state_b,
         rho_prev,
+        rho_prev_tmp,
         acc_a,
         acc_b,
         xsph_delta,
@@ -2877,6 +3069,7 @@ pub fn setup_water(
         cells_y,
         cells_z,
         cell_inv: 1.0 / cell_size,
+        grid_y0,
         splat_counts,
         splat,
         surface_max,
@@ -2891,27 +3084,15 @@ pub fn setup_water(
     });
 }
 
-/// Host write into an exact byte sub-range of `handle`, in place. The view is clamped to
-/// the written region (`offset_start` + `offset_end`), so the wgpu server takes its
-/// non-padding path (`queue.write_buffer`, no staging): a sub-range view with an open
-/// end would zero-pad the staging copy over the REST of the binding — i.e. it would wipe
-/// the live particles right after the spawn point.
-fn write_at(client: &Client, handle: &Handle, byte_offset: usize, data: cubecl::bytes::Bytes) {
-    let len = data.len() as u64;
-    let view = handle
-        .clone()
-        .offset_start(byte_offset as u64)
-        .offset_end(handle.size() - byte_offset as u64 - len);
-    client.write(&view, data);
-}
 
 /// Appends `positions` as new SPH particles at the end of the live set, initializing every
 /// per-particle buffer in place — including BOTH ping-pong halves, because the next fixed
 /// step may read either. `rho0` seeds the dense-state scratch exactly like `setup_water`.
 ///
-/// The spawn system runs in `Update`, i.e. after the frame's `run_water`; the writes are
-/// queued on the same cubecl stream, so they land after the tick that just ran and before
-/// the next one. Returns how many particles were actually appended (clamped by capacity).
+/// The spawn system runs in `Update`, i.e. after the frame's `run_water`, possibly on
+/// another worker thread — ordered before the next tick only because the app uses a
+/// single cubecl stream (`gpu::pin_to_one_stream`). Returns how many particles were
+/// actually appended (clamped by capacity).
 pub fn append_particles(
     client: &Client,
     p: &mut WaterParticles,
@@ -2923,34 +3104,36 @@ pub fn append_particles(
         return 0;
     }
     let start = p.num;
-    let byte_offset = start * 4 * core::mem::size_of::<f32>();
-
     let mut pos = Vec::with_capacity(n * 4);
-    let mut state = Vec::with_capacity(n * 4);
-    for v in &positions[..n] {
-        pos.extend_from_slice(&[v.x, v.y, v.z, 0.0]);
-        // Rest density: the first `compute_density` pass rewrites `state` entirely, but
-        // `rho_prev` is read as the delta-SPH denominator before its first overwrite.
-        state.extend_from_slice(&[rho0, 0.0, 0.0, 0.0]);
+    for (k, v) in positions[..n].iter().enumerate() {
+        // w = particle id (carried through the cell-order sort).
+        pos.extend_from_slice(&[v.x, v.y, v.z, (start + k) as f32]);
     }
-    let zero = vec![0.0f32; n * 4];
-    let bytes_of = |data: &[f32]| cubecl::bytes::Bytes::from_bytes_vec(f32::as_bytes(data).to_vec());
-
-    let pos_bytes = bytes_of(&pos);
-    let state_bytes = bytes_of(&state);
-    let zero_vel = bytes_of(&zero);
-    let zero_acc = bytes_of(&zero);
-    write_at(client, &p.pos_a, byte_offset, pos_bytes.clone());
-    write_at(client, &p.pos_b, byte_offset, pos_bytes);
-    write_at(client, &p.vel_a, byte_offset, zero_vel.clone());
-    write_at(client, &p.vel_b, byte_offset, zero_vel);
-    write_at(client, &p.state_a, byte_offset, state_bytes.clone());
-    write_at(client, &p.state_b, byte_offset, state_bytes.clone());
-    write_at(client, &p.rho_prev, byte_offset, state_bytes);
-    write_at(client, &p.acc_a, byte_offset, zero_acc.clone());
-    write_at(client, &p.acc_b, byte_offset, zero_acc.clone());
-    write_at(client, &p.xsph_delta, byte_offset, zero_acc.clone());
-    write_at(client, &p.press_cache, byte_offset, zero_acc);
+    // Fresh upload + kernel scatter (see `append_init` for why not host sub-range writes).
+    let src = client.create(cubecl::bytes::Bytes::from_bytes_vec(f32::as_bytes(&pos).to_vec()));
+    let cap = p.capacity;
+    unsafe {
+        append_init::launch_unchecked::<f32>(
+            client,
+            CubeCount::Static(n.div_ceil(LAUNCH_DIM as usize) as u32, 1, 1),
+            CubeDim::new_1d(LAUNCH_DIM),
+            BufferArg::from_raw_parts(src, n),
+            BufferArg::from_raw_parts(p.pos_a.clone(), cap),
+            BufferArg::from_raw_parts(p.pos_b.clone(), cap),
+            BufferArg::from_raw_parts(p.vel_a.clone(), cap),
+            BufferArg::from_raw_parts(p.vel_b.clone(), cap),
+            BufferArg::from_raw_parts(p.state_a.clone(), cap),
+            BufferArg::from_raw_parts(p.state_b.clone(), cap),
+            BufferArg::from_raw_parts(p.rho_prev.clone(), cap),
+            BufferArg::from_raw_parts(p.acc_a.clone(), cap),
+            BufferArg::from_raw_parts(p.acc_b.clone(), cap),
+            BufferArg::from_raw_parts(p.xsph_delta.clone(), cap),
+            BufferArg::from_raw_parts(p.press_cache.clone(), cap),
+            start,
+            n,
+            rho0,
+        );
+    }
 
     p.num += n;
     // The grid and the reused density/pressure evaluation no longer cover the full
