@@ -12,6 +12,7 @@ use std::f32::consts::PI;
 pub struct Organism {
     age: f32, // [s]
     surface_area: f32,
+    stress: f32, // [0,1]
 }
 
 #[derive(Bundle)]
@@ -40,34 +41,53 @@ pub fn update_organisms_system(
         //count += 1;
         let p = transform.translation.xz();
         let dt = time.delta_secs();
-        let available_water = surface.soil_moisture.get_nearest(p);
+
+        // sample nearest so that the value can ever become negative
+        let available_water = surface.soil_moisture.get_nearest(p).max(0.0);
         let required_water = general_params.grass.water_usage * dt;
+        // `add_volume` subtracts from the nearest cell, so never take more than that cell
+        // actually holds (otherwise the field itself goes negative and feeds back).
+        let used_water = required_water.min(available_water);
 
-        // still growing
-        if available_water >= required_water {
-            surface.soil_moisture.add_volume(p, -required_water);
+        // water stress
+        // too much or too little water -> increase stress
+        if used_water <= 0.0 || available_water > general_params.grass.max_moisture {
+            organism.stress += dt * general_params.grass.water_stress_factor;
+        } else if used_water == required_water {
+            // optimial conditions -> reduce stress
+            organism.stress -= dt * general_params.grass.water_stress_factor;
         }
 
-        if organism.age < MAX_SIZE {
+        // Guard against 0/0 when dt (or water_usage) is zero.
+        let metabolism_dt = if required_water > 0.0 {
+            dt * (used_water / required_water).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if used_water > 0.0 {
+            surface.soil_moisture.add_volume(p, -used_water);
 
-            let delta = dt.min(1.0 - organism.age);
-            transform.scale = Vec3::ONE * (organism.age + delta);
+            // still growing
+            if organism.age < MAX_SIZE {
+                let delta = metabolism_dt.min(1.0 - organism.age);
+                transform.scale = Vec3::ONE * (organism.age + delta).clamp(0.0, MAX_SIZE);
 
-            // add surface area usage
-            let delta_area = delta * general_params.grass.surface_area;
-            surface
-                .veg_density
-                .add_kernel(p, organism.surface_area, -1.0);
-            organism.surface_area += delta_area;
-            surface
-                .veg_density
-                .add_kernel(p, organism.surface_area, 1.0);
+                // add surface area usage
+                let delta_area = delta * general_params.grass.surface_area;
+                surface
+                    .veg_density
+                    .add_kernel(p, organism.surface_area, -1.0);
+                organism.surface_area += delta_area;
+                surface
+                    .veg_density
+                    .add_kernel(p, organism.surface_area, 1.0);
+            }
         }
 
-        organism.age += dt;
+        organism.age += metabolism_dt;
 
         // death
-        if available_water < required_water || organism.age > general_params.grass.max_age {
+        if organism.stress >= 1.0 || organism.age > general_params.grass.max_age {
             surface
                 .veg_density
                 .add_kernel(p, organism.surface_area, -1.0);
@@ -77,9 +97,6 @@ pub fn update_organisms_system(
     }
     //println!("entities: {}, {}s", count, now.elapsed().as_secs_f64());
 }
-
-const SPAWN_PROP: f32 = 0.01;
-const MIN_PROPAGATION_AGE: f32 = 2.0;
 
 pub fn propagate_organisms_system(
     mut commands: Commands,
@@ -98,10 +115,10 @@ pub fn propagate_organisms_system(
     let mut new_organisms = Vec::<OrganismBundle>::new();
 
     for (transform, organism) in organism_query.iter() {
-        if organism.age < MIN_PROPAGATION_AGE {
+        if organism.age < general_params.grass.min_propagation_age {
             continue;
         }
-        if rng.random::<f32>() >= SPAWN_PROP {
+        if rng.random::<f32>() >= general_params.grass.propagation_propability {
             continue;
         }
 
@@ -111,6 +128,9 @@ pub fn propagate_organisms_system(
             continue;
         }
         if surface.veg_density.get_bilinear(p) > 0.5 {
+            continue;
+        }
+        if surface.soil_moisture.get_bilinear(p) > general_params.grass.max_moisture {
             continue;
         }
 

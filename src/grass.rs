@@ -28,6 +28,18 @@ pub struct GrassParameters {
     /// bucket `cell_area * soil_depth * soil_porosity`).
     #[egui_probe(range = 0.0..=1.0 by 0.001)]
     pub water_usage: f32,
+    /// Time (s) for new plants until they start propagating
+    #[egui_probe(range = 0.0..=120.0 by 1.0)]
+    pub min_propagation_age: f32,
+    /// Probability (1/tick) for propagation
+    #[egui_probe(range = 0.0..=1.0 by 0.001)]
+    pub propagation_propability: f32,
+    /// Maximum moisture ratio for propagation target and stress
+    #[egui_probe(range = 0.0..=1.0 by 0.01)]
+    pub max_moisture: f32,
+    /// Water related stress accumulation speed [1/s]
+    #[egui_probe(range = 0.0..=1.0 by 0.01)]
+    pub water_stress_factor: f32,
 }
 
 impl Default for GrassParameters {
@@ -39,6 +51,10 @@ impl Default for GrassParameters {
             below_surface_depth: 0.08,
             surface_area: 0.25,
             water_usage: 0.01,
+            min_propagation_age: 2.0,
+            propagation_propability: 0.01,
+            max_moisture: 0.9,
+            water_stress_factor: 0.5,
         }
     }
 }
@@ -126,13 +142,13 @@ pub type GrassMaterial = ExtendedMaterial<StandardMaterial, GrassMaterialExtensi
 pub fn create_grass_material() -> GrassMaterial {
     ExtendedMaterial {
         base: StandardMaterial {
-            base_color: Color::srgb(0.357,0.400,0.224),
+            base_color: Color::srgb(0.357, 0.400, 0.224),
             alpha_mode: AlphaMode::Opaque,
             double_sided: true,
             ior: 1.5,
             perceptual_roughness: 0.6,
             reflectance: 0.302,
-            diffuse_transmission : 0.25,
+            diffuse_transmission: 0.25,
             cull_mode: None,
             ..default()
         },
