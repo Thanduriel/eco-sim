@@ -26,6 +26,10 @@ use cubecl::wgpu::wgpu as wgpu;
 #[derive(Resource)]
 pub struct GpuContext {
     pub client: Client,
+    /// Whether the wgpu device actually enabled f32 storage atomics. Water absorption
+    /// uses `Atomic<f32>::fetch_add` to deposit into the soil output; without the feature
+    /// the absorption pass is skipped (diffusion and particle physics keep working).
+    pub supports_f32_atomics: bool,
 }
 
 /// Pins `client` to ONE cubecl stream (the creating thread's), whichever thread uses it.
@@ -59,6 +63,10 @@ pub fn setup_gpu_context(
     render_adapter: Res<RenderAdapter>,
 ) {
     let adapter = render_adapter.clone().into_inner();
+    let supports_f32_atomics = render_device
+        .wgpu_device()
+        .features()
+        .contains(wgpu::Features::SHADER_FLOAT32_ATOMIC);
     // Backends::PRIMARY, not the default `Backends::all()`: this instance only ever
     // wraps Bevy's (Vulkan) adapter for cubecl, and the GL/GLES flags would make wgpu
     // probe the OpenGL backend via EGL — loading the Mesa EGL/GBM stack plus the NVIDIA
@@ -78,7 +86,10 @@ pub fn setup_gpu_context(
         cubecl::wgpu::init_device(setup, cubecl::wgpu::RuntimeOptions::default());
     let mut client = cubecl::Device::from(device).client();
     pin_to_one_stream(&mut client);
-    commands.insert_resource(GpuContext { client });
+    commands.insert_resource(GpuContext {
+        client,
+        supports_f32_atomics,
+    });
 }
 
 /// One field value becomes one `R32Float` texel (`[v]`, value in the red channel),

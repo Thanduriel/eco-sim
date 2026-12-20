@@ -49,7 +49,8 @@ impl Plugin for WaterPlugin {
                 render::update_water_surface_uniform,
                 render::update_particle_uniform,
             ),
-        )
-        .add_systems(FixedUpdate, physics::run_water);
+        );
+        // The FixedUpdate water/soil chain is wired in `main.rs` so diffusion, water
+        // absorption/compaction and the single soil readback have a fixed order.
     }
 }

@@ -58,119 +58,223 @@ fn diffusion_kernel_fe<F: Float + LaunchArg>(
             / (h * h);
 }
 
-/// Persistent GPU buffers for the diffusion field, so no buffer is (re)allocated per
-/// physics tick anymore; the sim result stays resident on the GPU and is shared with
-/// the renderer (via [`gpu::field_values_to_texels`] + `copy_buffer_to_texture`).
-pub struct DiffusionGpu {
-    input: Handle,
-    output: Handle,
-    texels: Handle,
-    size_x: usize,
-    size_y: usize,
+/// Copies the uploaded soil snapshot into the output when diffusion is disabled but
+/// water absorption still needs an output buffer for its atomic deposits.
+#[cube(launch_unchecked)]
+fn soil_copy_kernel<F: Float + LaunchArg>(input: &[F], output: &mut [F], n: usize) {
+    let i = ABSOLUTE_POS_X as usize;
+    if i >= n {
+        terminate!();
+    }
+    output[i] = input[i];
 }
 
-impl DiffusionGpu {
-    fn new(client: &Client, num_elem: usize, size_x: usize, size_y: usize) -> Self {
-        Self {
-            input: client.empty(num_elem * core::mem::size_of::<f32>()),
-            output: client.empty(num_elem * core::mem::size_of::<f32>()),
-            // 1 f32 texel per field value (R32Float layout).
-            texels: client.empty(num_elem * core::mem::size_of::<f32>()),
-            size_x,
-            size_y,
+/// Persistent GPU buffers shared by soil diffusion and water absorption.
+///
+/// `input` is the start-of-tick snapshot (CPU authoritative, uploaded once per tick).
+/// `output` receives this tick's diffused field and then the absorbed-water deposits:
+/// water kernels bind it as an `Atomic<f32>` slice and `fetch_add` directly into it.
+/// One extra f32 slot at the end of `output` carries the absorbed-particle count back
+/// to the host in the same readback as the field (so compaction adds no second sync).
+pub struct SoilGpuBuffers {
+    pub input: Handle,
+    pub output: Handle,
+    pub texels: Handle,
+    pub size_x: usize,
+    pub size_y: usize,
+    pub h: f32,
+    /// Set by [`prepare_soil`] once `output` is ready for this tick's deposits.
+    pub prepared: bool,
+    /// True when water absorption ran during this tick and packed its absorbed-particle
+    /// count into the extra output slot.
+    pub water_count_valid: bool,
+}
+
+#[derive(Resource, Default)]
+pub struct SoilGpu {
+    pub buffers: Option<SoilGpuBuffers>,
+}
+
+impl SoilGpu {
+    fn ensure(&mut self, client: &Client, size_x: usize, size_y: usize, h: f32) -> &mut SoilGpuBuffers {
+        let stale = self
+            .buffers
+            .as_ref()
+            .is_some_and(|b| b.size_x != size_x || b.size_y != size_y);
+        if self.buffers.is_none() || stale {
+            let n = size_x * size_y;
+            self.buffers = Some(SoilGpuBuffers {
+                input: client.empty(n * core::mem::size_of::<f32>()),
+                // + 1 slot for the packed absorbed-particle count (see type docs).
+                output: client.empty((n + 1) * core::mem::size_of::<f32>()),
+                // 1 f32 texel per field value (R32Float layout).
+                texels: client.empty(n * core::mem::size_of::<f32>()),
+                size_x,
+                size_y,
+                h,
+                prepared: false,
+                water_count_valid: false,
+            });
         }
+        self.buffers.as_mut().unwrap()
     }
 }
 
-pub fn run_cubecl(
+/// FixedUpdate stage 1: upload the CPU-authoritative soil field and produce this tick's
+/// soil output (diffusion, or a plain copy when diffusion is disabled). Runs before the
+/// water tick so absorption can use `input` as its probability snapshot and atomically
+/// add into `output` after diffusion has finished writing it.
+pub fn prepare_soil(
     time: Res<Time>,
     mut surface_query: Query<&mut terrain::Surface>,
     params: Res<parameters::GeneralParameters>,
     gpu_context: Res<gpu::GpuContext>,
-    terrain_assets: Res<terrain::TerrainAssets>,
-    mut field_vis_gpu: ResMut<gpu::FieldVisGpuData>,
-    mut diffusion_gpu: Local<Option<DiffusionGpu>>,
+    mut soil_gpu: ResMut<SoilGpu>,
 ) {
-    if !params.ground.soil_water.is_active {
+    let diffusion_on = params.ground.soil_water.is_active;
+    // Absorption without the device feature is skipped in `run_water`, so it does not
+    // need an output buffer either. (Diffusion still runs normally.)
+    let absorption_on = params.water.is_active
+        && params.water.absorption.enabled
+        && gpu_context.supports_f32_atomics;
+    if !diffusion_on && !absorption_on {
+        if let Some(bufs) = soil_gpu.buffers.as_mut() {
+            bufs.prepared = false;
+            bufs.water_count_valid = false;
+        }
         return;
     }
 
-    let mut surface = surface_query.single_mut().unwrap();
+    let surface = surface_query.single_mut().unwrap();
     let client = &gpu_context.client;
-
     let num_elem = surface.soil_moisture.buffer.len();
     let size_x = surface.soil_moisture.size.x;
     let size_y = surface.soil_moisture.size.y;
-    if diffusion_gpu.is_none() {
-        *diffusion_gpu = Some(DiffusionGpu::new(client, num_elem, size_x, size_y));
-    }
-    let gpu_bufs = diffusion_gpu.as_ref().unwrap();
-    let cube_dim = 32;
+    let bufs = soil_gpu.ensure(client, size_x, size_y, surface.soil_moisture.h);
+    bufs.prepared = false;
+    bufs.water_count_valid = false;
 
-    // Upload the CPU-authoritative field.
+    // Upload the CPU-authoritative snapshot.
     let data = cubecl::bytes::Bytes::from_bytes_vec(
         f32::as_bytes(&surface.soil_moisture.buffer).to_vec(),
     );
-    client.write(&gpu_bufs.input, data);
+    client.write(&bufs.input, data);
 
+    let cube_dim = 32u32;
     unsafe {
-        diffusion_kernel_fe::launch_unchecked::<f32>(
-            client,
-            CubeCount::Static(
-                gpu_bufs.size_x as u32 / cube_dim,
-                gpu_bufs.size_y as u32 / cube_dim,
-                1,
-            ),
-            CubeDim::new_2d(cube_dim, cube_dim),
-            BufferArg::from_raw_parts(gpu_bufs.input.clone(), num_elem),
-            BufferArg::from_raw_parts(gpu_bufs.output.clone(), num_elem),
-            time.delta_secs(),
-            f32::new(surface.soil_moisture.h),
-            f32::new(params.ground.soil_water.diffusivity),
-            match params.ground.soil_water.bc {
-                BoundaryCondition::Dirichlet(_) => 0,
-                BoundaryCondition::Closed => 1,
-            },
-            match params.ground.soil_water.bc {
-                BoundaryCondition::Dirichlet(val) => val,
-                BoundaryCondition::Closed => 0.0,
-            },
-            gpu_bufs.size_x,
-            gpu_bufs.size_y,
-        )
+        if diffusion_on {
+            diffusion_kernel_fe::launch_unchecked::<f32>(
+                client,
+                CubeCount::Static(
+                    bufs.size_x as u32 / cube_dim,
+                    bufs.size_y as u32 / cube_dim,
+                    1,
+                ),
+                CubeDim::new_2d(cube_dim, cube_dim),
+                BufferArg::from_raw_parts(bufs.input.clone(), num_elem),
+                BufferArg::from_raw_parts(bufs.output.clone(), num_elem),
+                time.delta_secs(),
+                f32::new(bufs.h),
+                f32::new(params.ground.soil_water.diffusivity),
+                match params.ground.soil_water.bc {
+                    BoundaryCondition::Dirichlet(_) => 0,
+                    BoundaryCondition::Closed => 1,
+                },
+                match params.ground.soil_water.bc {
+                    BoundaryCondition::Dirichlet(val) => val,
+                    BoundaryCondition::Closed => 0.0,
+                },
+                bufs.size_x,
+                bufs.size_y,
+            );
+        } else {
+            let dim = 64usize;
+            soil_copy_kernel::launch_unchecked::<f32>(
+                client,
+                CubeCount::Static(num_elem.div_ceil(dim) as u32, 1, 1),
+                CubeDim::new_1d(dim as u32),
+                BufferArg::from_raw_parts(bufs.input.clone(), num_elem),
+                BufferArg::from_raw_parts(bufs.output.clone(), num_elem),
+                num_elem,
+            );
+        }
+    }
+    bufs.prepared = true;
+}
+
+/// FixedUpdate stage 3: read this tick's soil output (including water deposits) back to
+/// the CPU, update the live water particle count from the packed compaction total,
+/// regenerate the soil-visualization texels and publish the GPU buffer for rendering.
+/// One readback covers both the field and the particle count.
+pub fn finalize_soil(
+    mut surface_query: Query<&mut terrain::Surface>,
+    gpu_context: Res<gpu::GpuContext>,
+    terrain_assets: Res<terrain::TerrainAssets>,
+    mut field_vis_gpu: ResMut<gpu::FieldVisGpuData>,
+    mut soil_gpu: ResMut<SoilGpu>,
+    particles: Option<ResMut<crate::water::physics::WaterParticles>>,
+) {
+    let Some(bufs) = soil_gpu.buffers.as_mut() else {
+        return;
     };
+    if !bufs.prepared {
+        return;
+    }
+    bufs.prepared = false;
+    let client = &gpu_context.client;
+    let num_elem = bufs.size_x * bufs.size_y;
 
-    // Back to CPU, as before (organisms read `soil_moisture` every tick).
-    let bytes = client.read_one_unchecked(gpu_bufs.output.clone());
-    surface.soil_moisture.buffer = f32::from_bytes(&bytes).to_vec();
-
-    // GPU-only presentation: texels <- output, then hand the buffer to the renderer.
+    // Visualization texels from the post-deposit output (including the wetting).
     unsafe {
         gpu::field_values_to_texels::launch_unchecked::<f32>(
             client,
             CubeCount::Static(
-                gpu_bufs.size_x as u32 / cube_dim,
-                gpu_bufs.size_y as u32 / cube_dim,
+                bufs.size_x as u32 / 32,
+                bufs.size_y as u32 / 32,
                 1,
             ),
-            CubeDim::new_2d(cube_dim, cube_dim),
-            BufferArg::from_raw_parts(gpu_bufs.output.clone(), num_elem),
-            BufferArg::from_raw_parts(gpu_bufs.texels.clone(), num_elem),
-            gpu_bufs.size_x,
-            gpu_bufs.size_y,
+            CubeDim::new_2d(32, 32),
+            BufferArg::from_raw_parts(bufs.output.clone(), num_elem),
+            BufferArg::from_raw_parts(bufs.texels.clone(), num_elem),
+            bufs.size_x,
+            bufs.size_y,
         )
     };
 
+    // Back to CPU (organisms read the CPU field every tick). The extra slot carries the
+    // number of particles absorbed this tick when water absorption ran.
+    let bytes = client.read_one_unchecked(bufs.output.clone());
+    let field = f32::from_bytes(&bytes);
+    let absorbed = if bufs.water_count_valid {
+        Some(field[num_elem].round().max(0.0) as usize)
+    } else {
+        None
+    };
+    bufs.water_count_valid = false;
+    {
+        let mut surface = surface_query.single_mut().unwrap();
+        surface.soil_moisture.buffer = field[..num_elem].to_vec();
+    }
+    if let (Some(absorbed), Some(mut p)) = (absorbed, particles) {
+        p.num = p.num.saturating_sub(absorbed);
+        if absorbed > 0 {
+            // Indices changed in `compact_particles`: the cached grid/density/pressure
+            // evaluation no longer matches the live set, so re-prime on the next tick.
+            p.eval_current = false;
+        }
+    }
+
+    // GPU-only presentation: hand the texel buffer to the renderer.
     let managed = client
         .get_resource::<cubecl::wgpu::WgpuServer<cubecl::wgpu::AutoCompiler>>(
-            gpu_bufs.texels.clone(),
+            bufs.texels.clone(),
         )
         .expect("cubecl buffer should still be alive");
     let resource = managed.resource();
     field_vis_gpu.soil.buffer = Some(resource.buffer.clone());
     field_vis_gpu.soil.offset = resource.offset;
-    field_vis_gpu.soil.width = gpu_bufs.size_x as u32;
-    field_vis_gpu.soil.height = gpu_bufs.size_y as u32;
+    field_vis_gpu.soil.width = bufs.size_x as u32;
+    field_vis_gpu.soil.height = bufs.size_y as u32;
     if field_vis_gpu.image != terrain_assets.field_vis_image {
         field_vis_gpu.image = terrain_assets.field_vis_image.clone();
     }

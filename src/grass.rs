@@ -24,7 +24,8 @@ pub struct GrassParameters {
     /// Land area (m²) claimed per organism per second of growth.
     #[egui_probe(range = 0.0..=5.0 by 0.01)]
     pub surface_area: f32,
-    /// Water (soil-moisture units) consumed per organism per game-second.
+    /// Soil saturation consumed per organism per game-second (one unit = a full column
+    /// bucket `cell_area * soil_depth * soil_porosity`).
     #[egui_probe(range = 0.0..=1.0 by 0.001)]
     pub water_usage: f32,
 }

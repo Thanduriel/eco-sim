@@ -164,28 +164,28 @@ impl SphParams {
         spacing: f32,
         domain: f32,
     ) -> Self {
-        let h = spacing * wp.smoothing_ratio;
+        let h = spacing * wp.sph.smoothing_ratio;
         Self {
             h,
             h2: h * h,
             sigma: 1.0 / (core::f32::consts::PI * h * h * h),
-            mass: wp.fluid_density * spacing * spacing * spacing,
-            rho0: wp.fluid_density,
+            mass: wp.sph.fluid_density * spacing * spacing * spacing,
+            rho0: wp.sph.fluid_density,
             rho_min_frac: 1.0,
-            b: wp.fluid_density * wp.sound_speed * wp.sound_speed / wp.gamma,
-            gamma: wp.gamma,
-            alpha: wp.viscosity_alpha,
-            speed_of_sound: wp.sound_speed,
+            b: wp.sph.fluid_density * wp.sph.sound_speed * wp.sph.sound_speed / wp.sph.gamma,
+            gamma: wp.sph.gamma,
+            alpha: wp.sph.viscosity_alpha,
+            speed_of_sound: wp.sph.sound_speed,
             // Production: uniform grid (integer atomics) + cell-order sort, so the
             // density/force sweeps read coalesced memory (the comptime `GridSorted`
             // kernel omits the list indirection load).
             neighbor: NeighborSearch::UniformGridSorted,
             domain,
             gravity: 9.81,
-            friction: wp.terrain_friction,
+            friction: wp.simulation.terrain_friction,
             boundary: BoundaryMode::Closed,
             correction: BoundaryCorrection::On,
-            xsph: wp.xsph,
+            xsph: wp.sph.xsph,
             // The pair-cohesion force (beta * m^2 * dW/dr, the GRADIENT form — the W/r
             // form was retired, see AGENTS.md) at a fixed smoothing ratio scales as
             // spacing^2: m ~ s^3 and dW/dr ~ 1/h^4 = 1/(ratio·s)^4, so m^2·dW/dr ~ s^2.
@@ -197,10 +197,10 @@ impl SphParams {
             // 0.02 -> breathing 215.6 m^2/1.19 layers, 0.08 -> violent 68.9 m^2/3.72).
             // NOTE: (h_ref/h)^3 (the old W/r form's scaling) overshoots by (s_ref/s) —
             // at 0.2 m it would run 25% hotter than the calibration.
-            cohesion: wp.cohesion_strength * (Self::F32_H_REF_025 / h).powi(2),
-            tension: wp.tension_strength,
-            cohesion_gate: wp.cohesion_curvature_gate,
-            diffusion: wp.diffusion,
+            cohesion: wp.sph.cohesion_strength * (Self::F32_H_REF_025 / h).powi(2),
+            tension: wp.sph.tension_strength,
+            cohesion_gate: wp.sph.cohesion_curvature_gate,
+            diffusion: wp.sph.diffusion,
         }
     }
 }
@@ -208,8 +208,17 @@ impl SphParams {
 /// Persistent GPU water state (double-buffered for ping-pong between steps).
 #[derive(Resource)]
 pub struct WaterParticles {
-    /// Live particle count (the initial blob, grown by the stream brush).
+    /// Live particle count (the initial blob, grown by the stream brush, reduced by
+    /// soil absorption).
     pub num: usize,
+    /// Monotonic allocator for the stable particle id stored in `pos.w`. It must NOT be
+    /// derived from `num`: absorption shrinks `num`, and reusing those numbers would
+    /// duplicate ids of surviving particles (breaking the deterministic absorption
+    /// hash and the sort-undo tests).
+    pub next_id: u32,
+    /// False until the startup warm-up gate has passed (so `publish_water` never submits
+    /// GPU work during the renderer's surface-reconfiguration window).
+    pub started: bool,
     /// Allocated per-particle capacity (>= `num`). The per-particle buffers and the grid
     /// list are sized at this at startup so particles can be APPENDED at runtime
     /// (`append_particles`) without reallocating any GPU buffer. Kernels always receive
@@ -543,6 +552,215 @@ pub(super) fn grid_reorder<F: Float + LaunchArg, I: Int + LaunchArg>(
         rho_dst[k * 4] = rho_src[j * 4];
     }
     list[k] = I::cast_from(k);
+}
+
+/// Marks particles absorbed by the soil this tick and atomically deposits their water
+/// directly into the soil OUTPUT buffer.
+///
+/// The probability reads the start-of-tick soil INPUT snapshot, while deposits go to
+/// the (already diffused) OUTPUT buffer: every particle sees the same moisture and the
+/// f32 atomic adds cannot race with the probability reads. The random draw is a
+/// stateless hash of the stable particle id + tick, so results are deterministic and
+/// need no RNG state or atomics. Soft saturation: several particles may deposit into
+/// the same cell in one tick and push it slightly above 1; the next tick's
+/// `clamp(1 - S, 0, 1)` availability then stops further absorption there.
+#[cube(launch_unchecked)]
+pub(super) fn absorb_mark(
+    pos: &[Vector<f32, Const<4>>],
+    soil_in: &[f32],
+    soil_out: &[Atomic<f32>],
+    terrain: &[f32],
+    soil_size: usize,
+    soil_inv_h: f32,
+    terrain_x: usize,
+    terrain_y: usize,
+    domain_size: f32,
+    num: usize,
+    tick: u32,
+    spacing: f32,
+    contact_band: f32,
+    rate: f32,
+    curve: f32,
+    dt_tick: f32,
+    delta_s: f32,
+    flags: &mut [u32],
+) {
+    let i = ABSOLUTE_POS_X as usize;
+    if i >= num {
+        terminate!();
+    }
+    let pv = pos[i];
+    let x = pv.extract(0usize);
+    let y = pv.extract(1usize);
+    let z = pv.extract(2usize);
+
+    // Bilinear terrain height + gradient (same sampling as the integrator).
+    let th = domain_size / f32::cast_from(terrain_x as f32);
+    let fx = x / th;
+    let fz = z / th;
+    let frac_x = clamp(fx - fx.floor(), f32::new(0.0_f32), f32::new(1.0_f32));
+    let frac_z = clamp(fz - fz.floor(), f32::new(0.0_f32), f32::new(1.0_f32));
+    let x0 = usize::cast_from(clamp(fx, f32::new(0.0_f32), f32::cast_from((terrain_x - 1) as f32)));
+    let x1 = usize::cast_from(clamp(
+        fx + f32::new(1.0_f32),
+        f32::new(0.0_f32),
+        f32::cast_from((terrain_x - 1) as f32),
+    ));
+    let z0 = usize::cast_from(clamp(fz, f32::new(0.0_f32), f32::cast_from((terrain_y - 1) as f32)));
+    let z1 = usize::cast_from(clamp(
+        fz + f32::new(1.0_f32),
+        f32::new(0.0_f32),
+        f32::cast_from((terrain_y - 1) as f32),
+    ));
+    let b00 = terrain[x0 + z0 * terrain_x];
+    let b10 = terrain[x1 + z0 * terrain_x];
+    let b01 = terrain[x0 + z1 * terrain_x];
+    let b11 = terrain[x1 + z1 * terrain_x];
+    let b = b00 * (f32::new(1.0_f32) - frac_x) * (f32::new(1.0_f32) - frac_z)
+        + b10 * frac_x * (f32::new(1.0_f32) - frac_z)
+        + b01 * (f32::new(1.0_f32) - frac_x) * frac_z
+        + b11 * frac_x * frac_z;
+    let gx = (b10 - b00) / th;
+    let gz = (b01 - b00) / th;
+    // Vertical gap threshold widened by the slope so the band means normal distance.
+    let slope = (f32::new(1.0_f32) + gx * gx + gz * gz).sqrt();
+    let in_contact = y - b <= contact_band * spacing * slope;
+
+    let mut absorbed = u32::new(0);
+    if in_contact {
+        // Bilinear soil-moisture (saturation) sample at the particle's column.
+        let sx = clamp(x * soil_inv_h, f32::new(0.0_f32), f32::cast_from((soil_size - 1) as f32));
+        let sz = clamp(z * soil_inv_h, f32::new(0.0_f32), f32::cast_from((soil_size - 1) as f32));
+        let ix0 = usize::cast_from(sx.floor());
+        let iz0 = usize::cast_from(sz.floor());
+        let ix1 = (ix0 + 1).min(soil_size - 1);
+        let iz1 = (iz0 + 1).min(soil_size - 1);
+        let tx = sx - f32::cast_from(ix0 as f32);
+        let tz = sz - f32::cast_from(iz0 as f32);
+        let m00 = soil_in[ix0 + iz0 * soil_size];
+        let m10 = soil_in[ix1 + iz0 * soil_size];
+        let m01 = soil_in[ix0 + iz1 * soil_size];
+        let m11 = soil_in[ix1 + iz1 * soil_size];
+        let s = (m00 * (f32::new(1.0_f32) - tx) + m10 * tx) * (f32::new(1.0_f32) - tz)
+            + (m01 * (f32::new(1.0_f32) - tx) + m11 * tx) * tz;
+
+        let avail = clamp(f32::new(1.0_f32) - s, f32::new(0.0_f32), f32::new(1.0_f32));
+        let availability = avail.powf(curve);
+        let prob = f32::new(1.0_f32) - (-(rate * availability * dt_tick)).exp();
+
+        // Stateless integer hash of (stable particle id, tick, fixed seed) -> uniform [0,1).
+        let id = u32::cast_from(pv.extract(3usize));
+        // All constants fit in i32 so the cubecl literal helper accepts them as u32.
+        let mut h = id * u32::new(747796405)
+            + tick * u32::new(1597334677)
+            + u32::new(277803737);
+        h = (h ^ (h >> u32::new(16))) * u32::new(0x7feb352d);
+        h = (h ^ (h >> u32::new(15))) * u32::new(0x45d9f3b);
+        h = h ^ (h >> u32::new(16));
+        let rnd = f32::cast_from(h >> u32::new(8)) * f32::new(1.0_f32 / 16777216.0_f32);
+
+        if rnd < prob {
+            absorbed = u32::new(1);
+            // Deposit into the nearest soil node and atomically add the saturation.
+            let cx = usize::cast_from(clamp(
+                (x * soil_inv_h + f32::new(0.5_f32)).floor(),
+                f32::new(0.0_f32),
+                f32::cast_from((soil_size - 1) as f32),
+            ));
+            let cz = usize::cast_from(clamp(
+                (z * soil_inv_h + f32::new(0.5_f32)).floor(),
+                f32::new(0.0_f32),
+                f32::cast_from((soil_size - 1) as f32),
+            ));
+            soil_out[cx + cz * soil_size].fetch_add(delta_s);
+        }
+    }
+    flags[i] = absorbed;
+}
+
+/// Compacts surviving particles into the target ping-pong parity. `scan[i]` is the
+/// exclusive prefix of absorbed flags, so survivor `i` lands at `i - scan[i]`.
+#[cube(launch_unchecked)]
+pub(super) fn compact_particles(
+    pos_src: &[Vector<f32, Const<4>>],
+    vel_src: &[Vector<f32, Const<4>>],
+    flags: &[u32],
+    scan: &[u32],
+    pos_dst: &mut [Vector<f32, Const<4>>],
+    vel_dst: &mut [Vector<f32, Const<4>>],
+    num: usize,
+) {
+    let i = ABSOLUTE_POS_X as usize;
+    if i >= num {
+        terminate!();
+    }
+    if flags[i] == u32::new(0) {
+        let k = i - usize::cast_from(scan[i]);
+        pos_dst[k] = pos_src[i];
+        vel_dst[k] = vel_src[i];
+    }
+}
+
+/// Copies compacted survivors from the scratch parity back into the live parity. When
+/// no particle was absorbed this is an identity copy, so the primed density/pressure/grid
+/// evaluation remains valid (only a tick that actually removes particles must re-prime).
+#[cube(launch_unchecked)]
+pub(super) fn copy_particles(
+    pos_src: &[Vector<f32, Const<4>>],
+    vel_src: &[Vector<f32, Const<4>>],
+    pos_dst: &mut [Vector<f32, Const<4>>],
+    vel_dst: &mut [Vector<f32, Const<4>>],
+    num: usize,
+) {
+    let i = ABSOLUTE_POS_X as usize;
+    if i >= num {
+        terminate!();
+    }
+    pos_dst[i] = pos_src[i];
+    vel_dst[i] = vel_src[i];
+}
+
+/// Packs a u32 total into the extra f32 slot at the end of the soil output so the
+/// compaction count travels back in the soil readback (no extra queue sync).
+#[cube(launch_unchecked)]
+pub(super) fn pack_u32_into_f32(
+    src: &[u32],
+    dst: &mut [f32],
+    src_idx: usize,
+    dst_idx: usize,
+) {
+    if ABSOLUTE_POS_X == 0 {
+        dst[dst_idx] = f32::cast_from(src[src_idx]);
+    }
+}
+
+/// Per-tick scratch for survivor compaction (allocated lazily by `run_water`; the
+/// capacities match the water particle buffer budget).
+pub(crate) struct AbsorbScratch {
+    flags: Handle,
+    scan: Handle,
+    totals: Handle,
+    offsets: Handle,
+    /// Compaction target; survivors are copied back into the live parity afterwards so
+    /// the ping-pong parity does not flip on an absorption pass.
+    pos_tmp: Handle,
+    vel_tmp: Handle,
+    nblocks: usize,
+}
+
+impl AbsorbScratch {
+    fn new(client: &Client, capacity: usize) -> Self {
+        let nblocks = capacity.div_ceil(64);
+        Self {
+            flags: client.empty(capacity * core::mem::size_of::<u32>()),
+            scan: client.empty((capacity + 1) * core::mem::size_of::<u32>()),
+            totals: client.empty(nblocks * core::mem::size_of::<u32>()),
+            offsets: client.empty((nblocks + 1) * core::mem::size_of::<u32>()),
+            pos_tmp: client.empty(capacity * 4 * core::mem::size_of::<f32>()),
+            vel_tmp: client.empty(capacity * 4 * core::mem::size_of::<f32>()),
+            nblocks,
+        }
+    }
 }
 
 /// Summation density: `rho_i = m sum_j W(|r_i - r_j|)` plus the Tait pressure stored next
@@ -2959,8 +3177,12 @@ pub fn setup_water(
     let params = &parameters.water;
     let client = &gpu_context.client;
 
-    let (sx, sy, sz) = (params.blob_size[0], params.blob_size[1], params.blob_size[2]);
-    let s = params.particle_spacing;
+    let (sx, sy, sz) = (
+        params.simulation.blob_size[0],
+        params.simulation.blob_size[1],
+        params.simulation.blob_size[2],
+    );
+    let s = params.simulation.particle_spacing;
     let (nx, ny, nz) = (
         (sx / s).ceil() as usize,
         (sy / s).ceil() as usize,
@@ -2969,7 +3191,7 @@ pub fn setup_water(
     let num = nx * ny * nz;
     // The stream brush appends particles at runtime, so every per-particle buffer (and
     // the grid list) is allocated at the full budget, not the initial blob size.
-    let capacity = params.max_particles.max(num);
+    let capacity = params.simulation.max_particles.max(num);
     let cx = crate::domain::CENTER.x;
     let cz = crate::domain::CENTER.y;
     // Float the blob above the LOCAL terrain: a fixed base_y can be below the ridge
@@ -3025,7 +3247,7 @@ pub fn setup_water(
     client.write(&vel_a, bytes(&vel));
     client.write(
         &rho_prev,
-        bytes(&vec![params.fluid_density; num * 4]),
+        bytes(&vec![params.sph.fluid_density; num * 4]),
     );
 
     let terrain_size = terrain.height_map.size;
@@ -3038,14 +3260,15 @@ pub fn setup_water(
     // `grid_count` clamps higher particles into the top layer anyway (same behavior as
     // a full-height grid) while the zero/count/scan kernels all scale with the cell
     // count — a full 64 m tall grid at small h is ~970k cells, ~7x the needed budget.
-    let cell_size = 2.0 * s * params.smoothing_ratio;
+    let cell_size = 2.0 * s * params.sph.smoothing_ratio;
     // The grid's floor is the terrain minimum (one cell of margin for the contact
     // stand-off): water settles in valleys below y = 0, and a 0-origin grid clamps all
     // of it into a single cell layer (measured +40-60% tick cost for sunken pools).
     let terrain_min = terrain.height_map.buffer.iter().copied().fold(f32::INFINITY, f32::min);
     let grid_y0 = terrain_min.min(0.0) - cell_size;
     let cells_x = (crate::domain::SIZE_F32.x / cell_size).ceil() as usize;
-    let cells_y = ((params.max_particle_height - grid_y0 + cell_size) / cell_size).ceil() as usize;
+    let cells_y =
+        ((params.simulation.max_particle_height - grid_y0 + cell_size) / cell_size).ceil() as usize;
     let cells_z = (crate::domain::SIZE_F32.y / cell_size).ceil() as usize;
     let cells = cells_x * cells_y * cells_z;
     let grid_counts = client.empty(cells * core::mem::size_of::<u32>());
@@ -3106,6 +3329,8 @@ pub fn setup_water(
 
     commands.insert_resource(WaterParticles {
         num,
+        next_id: num as u32,
+        started: false,
         capacity,
         pos_a,
         pos_b,
@@ -3166,10 +3391,11 @@ pub fn append_particles(
         return 0;
     }
     let start = p.num;
+    let first_id = p.next_id;
     let mut pos = Vec::with_capacity(n * 4);
     for (k, v) in positions[..n].iter().enumerate() {
-        // w = particle id (carried through the cell-order sort).
-        pos.extend_from_slice(&[v.x, v.y, v.z, (start + k) as f32]);
+        // w = stable particle id (carried through the cell-order sort).
+        pos.extend_from_slice(&[v.x, v.y, v.z, (first_id as u64 + k as u64) as f32]);
     }
     // Fresh upload + kernel scatter (see `append_init` for why not host sub-range writes).
     let src = client.create(cubecl::bytes::Bytes::from_bytes_vec(f32::as_bytes(&pos).to_vec()));
@@ -3198,6 +3424,7 @@ pub fn append_particles(
     }
 
     p.num += n;
+    p.next_id = p.next_id.wrapping_add(n as u32);
     // The grid and the reused density/pressure evaluation no longer cover the full
     // particle set: the next tick must re-prime.
     p.eval_current = false;
@@ -3217,12 +3444,16 @@ fn gpu_buffer_of(client: &Client, handle: &Handle) -> (cubecl::wgpu::wgpu::Buffe
     (resource.buffer.clone(), resource.offset)
 }
 
+/// FixedUpdate stage 2: one SPH tick, then (when enabled) soil absorption and survivor
+/// compaction. Soil preparation/diffusion ran before this system (`prepare_soil`); the
+/// soil readback and visual publication run after (`finalize_soil`, `publish_water`).
 pub fn run_water(
     params: Res<parameters::GeneralParameters>,
     gpu_context: Res<gpu::GpuContext>,
-    terrain_assets: Res<terrain::TerrainAssets>,
-    mut field_vis_gpu: ResMut<gpu::FieldVisGpuData>,
     particles: Option<ResMut<WaterParticles>>,
+    mut soil_gpu: ResMut<crate::diffusion::SoilGpu>,
+    mut absorb_scratch: Local<Option<AbsorbScratch>>,
+    mut absorption_tick: Local<u32>,
     // Runtime-parameter signature for invalidating the reused evaluations.
     mut param_sig: Local<Option<(f32, f32, f32, f32, f32, f32, f32, f32)>>,
 ) {
@@ -3245,12 +3476,12 @@ pub fn run_water(
             return;
         }
     }
+    p.started = true;
 
-
-    let sub = wp.substeps.max(1);
+    let sub = wp.simulation.substeps.max(1);
     let dt =
         1.0 / parameters::PHYSICS_TICKS_PER_SEC as f32 / sub as f32;
-    let s = wp.particle_spacing;
+    let s = wp.simulation.particle_spacing;
     let sph = SphParams::from_water_parameters(wp, s, crate::domain::SIZE_F32.x);
 
     // Runtime parameter edits (F4) change the density/pressure evaluation: the cached
@@ -3259,8 +3490,8 @@ pub fn run_water(
     {
         let w = &params.water;
         let sig = (
-            w.fluid_density, w.sound_speed, w.gamma, w.viscosity_alpha, w.xsph,
-            w.diffusion, w.stiffness_clamp, w.smoothing_ratio,
+            w.sph.fluid_density, w.sph.sound_speed, w.sph.gamma, w.sph.viscosity_alpha,
+            w.sph.xsph, w.sph.diffusion, w.sph.stiffness_clamp, w.sph.smoothing_ratio,
         );
         let changed = param_sig.map_or(true, |old| old != sig);
         *param_sig = Some(sig);
@@ -3270,6 +3501,147 @@ pub fn run_water(
     }
 
     sph_tick(client, &mut p, sph, dt, sub as usize);
+
+    // Soil absorption: once per physics tick (not per substep, so the probability does
+    // not depend on the auto-scaled substep count). The probability reads the uploaded
+    // soil INPUT snapshot; deposits atomically add into the diffused OUTPUT buffer.
+    if wp.absorption.enabled && gpu_context.supports_f32_atomics {
+        let ground = &params.ground;
+        if let Some(bufs) = soil_gpu.buffers.as_mut() {
+            let capacity = p.capacity;
+            let soil_size = bufs.size_x;
+            let num_elem = soil_size * bufs.size_y;
+            if bufs.prepared && soil_size == bufs.size_y && ground.soil_depth > 0.0 && ground.soil_porosity > 0.0 {
+                let scratch = absorb_scratch.get_or_insert_with(|| AbsorbScratch::new(client, capacity));
+                let num = p.num;
+                let dim = LAUNCH_DIM;
+                let wgs = num.div_ceil(dim as usize) as u32;
+                let (pos_live, vel_live) = if p.current_is_b {
+                    (p.pos_b.clone(), p.vel_b.clone())
+                } else {
+                    (p.pos_a.clone(), p.vel_a.clone())
+                };
+                let (pos_tmp, vel_tmp) = (scratch.pos_tmp.clone(), scratch.vel_tmp.clone());
+                let soil_h = bufs.h;
+                // Field world-to-grid scale: one world metre spans 1/h soil cells.
+                let soil_inv_h = 1.0 / soil_h;
+                let delta_s = s * s * s / (soil_h * soil_h * ground.soil_depth * ground.soil_porosity);
+                let tick = *absorption_tick;
+                let nblocks = num.div_ceil(64);
+                unsafe {
+                    absorb_mark::launch_unchecked(
+                        client,
+                        CubeCount::Static(wgs, 1, 1),
+                        CubeDim::new_1d(dim),
+                        BufferArg::from_raw_parts(pos_live.clone(), num),
+                        BufferArg::from_raw_parts(bufs.input.clone(), num_elem),
+                        BufferArg::from_raw_parts(bufs.output.clone(), num_elem),
+                        BufferArg::from_raw_parts(p.terrain.clone(), p.terrain_x * p.terrain_y),
+                        soil_size,
+                        soil_inv_h,
+                        p.terrain_x,
+                        p.terrain_y,
+                        crate::domain::SIZE_F32.x,
+                        num,
+                        tick,
+                        s,
+                        wp.absorption.contact_band,
+                        wp.absorption.rate,
+                        wp.absorption.curve,
+                        1.0 / parameters::PHYSICS_TICKS_PER_SEC as f32,
+                        delta_s,
+                        BufferArg::from_raw_parts(scratch.flags.clone(), capacity),
+                    );
+                    // Exclusive prefix of absorbed flags -> survivor destination.
+                    grid_block_totals::launch_unchecked::<u32>(
+                        client,
+                        CubeCount::Static(nblocks.div_ceil(dim as usize) as u32, 1, 1),
+                        CubeDim::new_1d(dim),
+                        BufferArg::from_raw_parts(scratch.flags.clone(), num),
+                        BufferArg::from_raw_parts(scratch.totals.clone(), scratch.nblocks),
+                        num,
+                        64,
+                        nblocks,
+                    );
+                    grid_block_prefix::launch_unchecked::<u32>(
+                        client,
+                        CubeCount::Static(1, 1, 1),
+                        CubeDim::new_1d(1),
+                        BufferArg::from_raw_parts(scratch.totals.clone(), scratch.nblocks),
+                        BufferArg::from_raw_parts(scratch.offsets.clone(), scratch.nblocks + 1),
+                        nblocks,
+                    );
+                    grid_inner_scan::launch_unchecked::<u32>(
+                        client,
+                        CubeCount::Static(wgs, 1, 1),
+                        CubeDim::new_1d(dim),
+                        BufferArg::from_raw_parts(scratch.flags.clone(), num),
+                        BufferArg::from_raw_parts(scratch.offsets.clone(), nblocks + 1),
+                        BufferArg::from_raw_parts(scratch.scan.clone(), capacity + 1),
+                        num,
+                        64,
+                    );
+                    compact_particles::launch_unchecked(
+                        client,
+                        CubeCount::Static(wgs, 1, 1),
+                        CubeDim::new_1d(dim),
+                        BufferArg::from_raw_parts(pos_live.clone(), num),
+                        BufferArg::from_raw_parts(vel_live.clone(), num),
+                        BufferArg::from_raw_parts(scratch.flags.clone(), num),
+                        BufferArg::from_raw_parts(scratch.scan.clone(), num + 1),
+                        BufferArg::from_raw_parts(pos_tmp.clone(), capacity),
+                        BufferArg::from_raw_parts(vel_tmp.clone(), capacity),
+                        num,
+                    );
+                    copy_particles::launch_unchecked(
+                        client,
+                        CubeCount::Static(wgs, 1, 1),
+                        CubeDim::new_1d(dim),
+                        BufferArg::from_raw_parts(pos_tmp.clone(), num),
+                        BufferArg::from_raw_parts(vel_tmp.clone(), num),
+                        BufferArg::from_raw_parts(pos_live.clone(), capacity),
+                        BufferArg::from_raw_parts(vel_live.clone(), capacity),
+                        num,
+                    );
+                    // offsets[nblocks] = total absorbed. Carry it back in the soil
+                    // readback's extra slot (the next `finalize_soil` consumes it).
+                    pack_u32_into_f32::launch_unchecked(
+                        client,
+                        CubeCount::Static(1, 1, 1),
+                        CubeDim::new_1d(1),
+                        BufferArg::from_raw_parts(scratch.offsets.clone(), nblocks + 1),
+                        BufferArg::from_raw_parts(bufs.output.clone(), num_elem + 1),
+                        nblocks,
+                        num_elem,
+                    );
+                }
+                // The live parity is unchanged. If any particle was absorbed the count
+                // readback in `finalize_soil` invalidates the cached evaluation; a tick
+                // with zero absorptions keeps the primed grid/density valid.
+                bufs.water_count_valid = true;
+                *absorption_tick = absorption_tick.wrapping_add(1);
+            }
+        }
+    }
+
+}
+
+/// FixedUpdate stage 4: rebuild the water surface/particle streams and publish them for
+/// rendering. Runs after `finalize_soil` has updated `num` and the compacted parity.
+pub fn publish_water(
+    params: Res<parameters::GeneralParameters>,
+    gpu_context: Res<gpu::GpuContext>,
+    terrain_assets: Res<terrain::TerrainAssets>,
+    mut field_vis_gpu: ResMut<gpu::FieldVisGpuData>,
+    particles: Option<Res<WaterParticles>>,
+) {
+    let Some(p) = particles else { return };
+    if !p.started || !params.water.is_active {
+        return;
+    }
+    let client = &gpu_context.client;
+    let wp = &params.water;
+
     // Debug splat (F5 water-count overlay): clear counts, scatter particles, convert
     // to texels — but ONLY when that overlay is actually displayed. The stream is an
     // n-sized scatter + two cell-sized dispatches every tick (measured ~0.5 ms/tick of
@@ -3312,7 +3684,7 @@ pub fn run_water(
                 CubeDim::new_1d(dim),
                 BufferArg::from_raw_parts(p.splat_counts.clone(), cells_sq),
                 BufferArg::from_raw_parts(p.splat.clone(), cells_sq),
-                wp.debug_count_scale,
+                wp.debug.count_scale,
                 p.cells,
             );
         }
@@ -3361,7 +3733,7 @@ pub fn run_water(
             crate::domain::SIZE_F32.x,
             p.cells,
             p.num,
-            wp.max_particle_height + 2.0 * (wp.particle_spacing * wp.smoothing_ratio),
+            wp.simulation.max_particle_height + 2.0 * (wp.simulation.particle_spacing * wp.sph.smoothing_ratio),
             SURFACE_MIN_Y,
         );
         surface_dilate::launch_unchecked::<u32>(
@@ -3396,7 +3768,7 @@ pub fn run_water(
             p.terrain_x,
             p.terrain_y,
             SURFACE_MIN_Y,
-            wp.surface_smooth,
+            wp.surface.smooth,
         );
     }
     let (surface_buf, surface_off) = gpu_buffer_of(client, &p.surface);

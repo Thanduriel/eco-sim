@@ -111,7 +111,7 @@ pub fn water_stream_system(
         return;
     }
     let wp = &params.water;
-    spawn_state.0 += wp.spawn_flow * time.delta_secs();
+    spawn_state.0 += wp.spawn.flow * time.delta_secs();
     let n = spawn_state
         .0
         .floor()
@@ -131,14 +131,14 @@ pub fn water_stream_system(
             rng.random::<f32>() - 0.5,
             0.0,
             rng.random::<f32>() - 0.5,
-        ) * (2.0 * wp.spawn_radius);
-        positions.push(point + Vec3::Y * wp.spawn_height_offset + jitter);
+        ) * (2.0 * wp.spawn.radius);
+        positions.push(point + Vec3::Y * wp.spawn.height_offset + jitter);
     }
     water::physics::append_particles(
         &gpu_context.client,
         &mut particles,
         &positions,
-        wp.fluid_density,
+        wp.sph.fluid_density,
     );
 }
 

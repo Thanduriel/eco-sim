@@ -136,19 +136,19 @@ pub fn setup_water_surface(
         uniform: WaterSurfaceUniform {
             center: Vec2::new(domain::CENTER.x, domain::CENTER.y),
             world_size: domain::SIZE_F32.x,
-            depth_scale: params.water.surface_depth_scale,
-            edge_band: params.water.surface_edge_band,
-            base_alpha: params.water.surface_base_alpha,
-            deep_alpha: params.water.surface_deep_alpha,
-            fresnel_strength: params.water.surface_fresnel,
-            specular_strength: params.water.surface_specular,
-            specular_power: params.water.surface_spec_power,
+            depth_scale: params.water.surface.depth_scale,
+            edge_band: params.water.surface.edge_band,
+            base_alpha: params.water.surface.base_alpha,
+            deep_alpha: params.water.surface.deep_alpha,
+            fresnel_strength: params.water.surface.fresnel,
+            specular_strength: params.water.surface.specular,
+            specular_power: params.water.surface.spec_power,
             sky_tint: Vec3::new(0.44, 0.58, 0.74),
-            wave_amplitude: params.water.surface_wave_amplitude,
-            wave_size: params.water.surface_wave_size,
-            wave_speed: params.water.surface_wave_speed,
-            foam_strength: params.water.surface_foam,
-            foam_band: params.water.surface_foam_band,
+            wave_amplitude: params.water.surface.wave_amplitude,
+            wave_size: params.water.surface.wave_size,
+            wave_speed: params.water.surface.wave_speed,
+            foam_strength: params.water.surface.foam,
+            foam_band: params.water.surface.foam_band,
             ..default()
         },
         surface_texture: terrain_assets.water_surface_image.clone(),
@@ -181,33 +181,33 @@ pub fn update_water_surface_uniform(
         return;
     };
     let wp = &params.water;
-    if material.uniform.depth_scale == wp.surface_depth_scale
-        && material.uniform.edge_band == wp.surface_edge_band
-        && material.uniform.base_alpha == wp.surface_base_alpha
-        && material.uniform.deep_alpha == wp.surface_deep_alpha
-        && material.uniform.fresnel_strength == wp.surface_fresnel
-        && material.uniform.specular_strength == wp.surface_specular
-        && material.uniform.specular_power == wp.surface_spec_power
-        && material.uniform.wave_amplitude == wp.surface_wave_amplitude
-        && material.uniform.wave_size == wp.surface_wave_size
-        && material.uniform.wave_speed == wp.surface_wave_speed
-        && material.uniform.foam_strength == wp.surface_foam
-        && material.uniform.foam_band == wp.surface_foam_band
+    if material.uniform.depth_scale == wp.surface.depth_scale
+        && material.uniform.edge_band == wp.surface.edge_band
+        && material.uniform.base_alpha == wp.surface.base_alpha
+        && material.uniform.deep_alpha == wp.surface.deep_alpha
+        && material.uniform.fresnel_strength == wp.surface.fresnel
+        && material.uniform.specular_strength == wp.surface.specular
+        && material.uniform.specular_power == wp.surface.spec_power
+        && material.uniform.wave_amplitude == wp.surface.wave_amplitude
+        && material.uniform.wave_size == wp.surface.wave_size
+        && material.uniform.wave_speed == wp.surface.wave_speed
+        && material.uniform.foam_strength == wp.surface.foam
+        && material.uniform.foam_band == wp.surface.foam_band
     {
         return;
     }
-    material.uniform.depth_scale = wp.surface_depth_scale;
-    material.uniform.edge_band = wp.surface_edge_band;
-    material.uniform.base_alpha = wp.surface_base_alpha;
-    material.uniform.deep_alpha = wp.surface_deep_alpha;
-    material.uniform.fresnel_strength = wp.surface_fresnel;
-    material.uniform.specular_strength = wp.surface_specular;
-    material.uniform.specular_power = wp.surface_spec_power;
-    material.uniform.wave_amplitude = wp.surface_wave_amplitude;
-    material.uniform.wave_size = wp.surface_wave_size;
-    material.uniform.wave_speed = wp.surface_wave_speed;
-    material.uniform.foam_strength = wp.surface_foam;
-    material.uniform.foam_band = wp.surface_foam_band;
+    material.uniform.depth_scale = wp.surface.depth_scale;
+    material.uniform.edge_band = wp.surface.edge_band;
+    material.uniform.base_alpha = wp.surface.base_alpha;
+    material.uniform.deep_alpha = wp.surface.deep_alpha;
+    material.uniform.fresnel_strength = wp.surface.fresnel;
+    material.uniform.specular_strength = wp.surface.specular;
+    material.uniform.specular_power = wp.surface.spec_power;
+    material.uniform.wave_amplitude = wp.surface.wave_amplitude;
+    material.uniform.wave_size = wp.surface.wave_size;
+    material.uniform.wave_speed = wp.surface.wave_speed;
+    material.uniform.foam_strength = wp.surface.foam;
+    material.uniform.foam_band = wp.surface.foam_band;
 }
 
 // ---------------------------------------------------------------------------
@@ -310,17 +310,17 @@ pub fn setup_particles(
     mut field_vis_gpu: ResMut<gpu::FieldVisGpuData>,
 ) {
     let wp = &params.water;
-    let s = wp.particle_spacing;
+    let s = wp.simulation.particle_spacing;
     let (nx, ny, nz) = (
-        (wp.blob_size[0] / s).ceil() as usize,
-        (wp.blob_size[1] / s).ceil() as usize,
-        (wp.blob_size[2] / s).ceil() as usize,
+        (wp.simulation.blob_size[0] / s).ceil() as usize,
+        (wp.simulation.blob_size[1] / s).ceil() as usize,
+        (wp.simulation.blob_size[2] / s).ceil() as usize,
     );
     let blob_num = nx * ny * nz;
     if blob_num == 0 {
         return;
     }
-    let capacity = wp.max_particles.max(blob_num);
+    let capacity = wp.simulation.max_particles.max(blob_num);
 
     // Quad list: 4 vertices per particle. The particle index is carried as a
     // per-vertex ATTRIBUTE (same value for all 4 corners of a quad), and the corner
@@ -375,8 +375,8 @@ pub fn setup_particles(
 
     let material = materials.add(ParticleMaterial {
         uniform: ParticleUniform {
-            size: wp.particle_size,
-            alpha: if wp.particle_vis { wp.particle_alpha } else { 0.0 },
+            size: wp.particles.size,
+            alpha: if wp.particles.enabled { wp.particles.alpha } else { 0.0 },
             count: blob_num as f32,
             ..default()
         },
@@ -411,8 +411,8 @@ pub fn update_particle_uniform(
         return;
     };
     let wp = &params.water;
-    let want_size = if wp.particle_vis { wp.particle_size } else { 0.0 };
-    let want_alpha = if wp.particle_vis { wp.particle_alpha } else { 0.0 };
+    let want_size = if wp.particles.enabled { wp.particles.size } else { 0.0 };
+    let want_alpha = if wp.particles.enabled { wp.particles.alpha } else { 0.0 };
     let want_count = particles.as_ref().map_or(0.0, |p| p.num as f32);
     if material.uniform.size == want_size
         && material.uniform.alpha == want_alpha

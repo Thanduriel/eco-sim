@@ -53,10 +53,21 @@
             },
         ))
         .ok()?;
+        // The app's Bevy `Functionality` device requests every adapter feature, and
+        // cubecl's compiler emits `atomic<f32>` whenever the ADAPTER supports
+        // SHADER_FLOAT32_ATOMIC. A test device created with no features would reject
+        // such a shader, so mirror the adapter feature here when it is available.
+        let mut required_features = wgpu::Features::empty();
+        if adapter
+            .features()
+            .contains(wgpu::Features::SHADER_FLOAT32_ATOMIC)
+        {
+            required_features |= wgpu::Features::SHADER_FLOAT32_ATOMIC;
+        }
         let (device, queue) = bevy::tasks::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("eco-sim water tests"),
-                required_features: wgpu::Features::empty(),
+                required_features,
                 // `wgpu::Limits::default()` is the WEBGPU default of 8 storage buffers
                 // per shader stage — NOT a hardware limit (this machine's driver reports
                 // 524,288 for the app device, which Bevy requests via the adapter's
@@ -90,6 +101,31 @@
         // One stream regardless of the calling thread, like the app (`gpu::setup_gpu_context`).
         crate::gpu::pin_to_one_stream(&mut client);
         Some(client)
+    }
+
+    /// Whether the headless test adapter exposes the f32 atomic extension used by
+    /// soil absorption. The app enables every adapter feature through Bevy's default
+    /// `Functionality` priority, so this mirrors production on this machine.
+    fn test_gpu_has_f32_atomics() -> bool {
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgpu::Backends::PRIMARY;
+        desc.flags.remove(wgpu::InstanceFlags::DEBUG);
+        let instance = wgpu::Instance::new(desc);
+        let Some(adapter) = bevy::tasks::block_on(instance.request_adapter(
+            &wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: false,
+                compatible_surface: None,
+                apply_limit_buckets: false,
+            },
+        ))
+        .ok()
+        else {
+            return false;
+        };
+        adapter
+            .features()
+            .contains(wgpu::Features::SHADER_FLOAT32_ATOMIC)
     }
 
     /// Storage-binding regression probe (see `test_gpu_client`'s limits comment): nine
@@ -294,6 +330,8 @@
             };
             let p = WaterParticles {
                 num: self.num,
+                next_id: self.num as u32,
+                started: false,
                 capacity: self.num,
                 pos_a: self.pos_a.clone(),
                 pos_b: self.pos_b.clone(),
@@ -1148,6 +1186,8 @@
         let list = alloc_u(num);
         let p = WaterParticles {
             num,
+            next_id: num as u32,
+            started: false,
             capacity: num,
             pos_a: pos_h.clone(),
             pos_b: pos_h.clone(),
@@ -1274,6 +1314,8 @@
         client.write(&pos_h, cubecl::bytes::Bytes::from_bytes_vec(f32::as_bytes(&pos).to_vec()));
         let p = WaterParticles {
             num,
+            next_id: num as u32,
+            started: false,
             capacity,
             pos_a: pos_h.clone(),
             pos_b: alloc(capacity * 4),
@@ -1443,6 +1485,8 @@
         client.write(&tn, cubecl::bytes::Bytes::from_bytes_vec(f32::as_bytes(&tdata).to_vec()));
         let p = WaterParticles {
             num,
+            next_id: num as u32,
+            started: false,
             capacity: num,
             pos_a: pos_h.clone(),
             pos_b: alloc(pos.len()),
@@ -1584,12 +1628,12 @@
             (0.5f32, 1.0 / 240.0, "0.50 spacing, 4 substeps (old calibration)"),
         ];
         for (spacing, dt, label) in cases {
-            let h = spacing * wp.smoothing_ratio;
+            let h = spacing * wp.sph.smoothing_ratio;
             let cell_size = 2.0 * h;
             let cells_x = (crate::domain::SIZE_F32.x / cell_size).ceil() as usize;
             let cells_z = (crate::domain::SIZE_F32.y / cell_size).ceil() as usize;
             // Production Y-cap: the grid only covers the water column.
-            let cells_y = ((wp.max_particle_height + cell_size) / cell_size).ceil() as usize;
+            let cells_y = ((wp.simulation.max_particle_height + cell_size) / cell_size).ceil() as usize;
             let n_cells = cells_x * cells_y * cells_z;
             let (nx, ny, nz) = (
                 (blob[0] / spacing) as usize,
@@ -1635,14 +1679,16 @@
             let vel_h = alloc(vel.len());
             write(&vel_h, &vel);
             let state = alloc(pos.len());
-            write(&state, &vec![wp.fluid_density; num * 4]);
+            write(&state, &vec![wp.sph.fluid_density; num * 4]);
             let rho_prev = alloc(pos.len());
-            write(&rho_prev, &vec![wp.fluid_density; num * 4]);
+            write(&rho_prev, &vec![wp.sph.fluid_density; num * 4]);
             let acc = alloc(pos.len());
             let terr_h = alloc(tx * ty);
             write(&terr_h, &terrain);
             let p = WaterParticles {
                 num,
+                next_id: num as u32,
+                started: false,
                 capacity: num,
                 pos_a: pos_h.clone(),
                 pos_b: alloc(pos.len()),
@@ -1865,9 +1911,9 @@
         let wp = crate::parameters::WaterParameters::default();
         let spacing = 0.25f32;
         let dt = 1.0 / 480.0;
-        let cell = 2.0 * spacing * wp.smoothing_ratio;
+        let cell = 2.0 * spacing * wp.sph.smoothing_ratio;
         let cells_x = (crate::domain::SIZE_F32.x / cell).ceil() as usize;
-        let cells_y = ((wp.max_particle_height + cell) / cell).ceil() as usize;
+        let cells_y = ((wp.simulation.max_particle_height + cell) / cell).ceil() as usize;
         let cells_z = (crate::domain::SIZE_F32.y / cell).ceil() as usize;
         let n_cells = cells_x * cells_y * cells_z;
         let alloc = |n: usize| client.empty(n * core::mem::size_of::<f32>());
@@ -1936,12 +1982,14 @@
             let vel_h = alloc(vel.len());
             write(&vel_h, &vel);
             let state = alloc(pos.len());
-            write(&state, &vec![wp.fluid_density; num * 4]);
+            write(&state, &vec![wp.sph.fluid_density; num * 4]);
             let rho_prev = alloc(pos.len());
-            write(&rho_prev, &vec![wp.fluid_density; num * 4]);
+            write(&rho_prev, &vec![wp.sph.fluid_density; num * 4]);
             let acc = alloc(pos.len());
             let p = WaterParticles {
                 num,
+                next_id: num as u32,
+                started: false,
                 capacity: num,
                 pos_a: pos_h.clone(),
                 pos_b: alloc(pos.len()),
@@ -2124,6 +2172,8 @@
         let sh = alloc_u(cells + 1);
         let p = WaterParticles {
             num: cells,
+            next_id: cells as u32,
+            started: false,
             capacity: cells,
             pos_a: ch.clone(), pos_b: ch.clone(),
             vel_a: ch.clone(), vel_b: ch.clone(),
@@ -2256,6 +2306,8 @@
             client.write(&tn, cubecl::bytes::Bytes::from_bytes_vec(f32::as_bytes(&tdata).to_vec()));
             WaterParticles {
                 num,
+                next_id: num as u32,
+                started: false,
                 capacity: num,
                 pos_a: pos_h.clone(),
                 pos_b: alloc(pos.len()),
@@ -2379,7 +2431,7 @@
             return;
         };
         let wp = crate::parameters::WaterParameters::default();
-        let s = wp.particle_spacing;
+        let s = wp.simulation.particle_spacing;
         let dim = LAUNCH_DIM;
         let wgs = |n: usize| n.div_ceil(dim as usize) as u32;
         const TREADS: usize = 64;
@@ -2387,14 +2439,14 @@
 
         // Production-shaped grid: cell size = 2h, full 64 m horizontal extent, vertical
         // extent capped at max_particle_height + 2h like `setup_water`.
-        let cell_size = 2.0 * s * wp.smoothing_ratio;
+        let cell_size = 2.0 * s * wp.sph.smoothing_ratio;
         // PROFILE_SUNKEN=1: lower terrain AND blob by 5 m, so the water sits below
         // y = 0 like the in-app valley pools (terrain valleys reach ~-2.5 m). The grid
         // origin follows the terrain minimum like `setup_water`.
         let sunken = if std::env::var("PROFILE_SUNKEN").is_ok_and(|v| v == "1") { 5.0f32 } else { 0.0 };
         let grid_y0 = -2.5 - sunken - cell_size;
         let cells_x = (crate::domain::SIZE_F32.x / cell_size).ceil() as usize;
-        let cells_y = ((wp.max_particle_height - grid_y0 + cell_size) / cell_size).ceil() as usize;
+        let cells_y = ((wp.simulation.max_particle_height - grid_y0 + cell_size) / cell_size).ceil() as usize;
         let cells_z = (crate::domain::SIZE_F32.y / cell_size).ceil() as usize;
         let cells = cells_x * cells_y * cells_z;
         let cell_inv = 1.0 / cell_size;
@@ -2421,7 +2473,7 @@
             h, h2, sigma, mass, rho0, rho_min_frac, b, gamma, alpha, speed_of_sound,
             domain, gravity, friction, boundary, correction, xsph, diffusion, ..
         } = sph;
-        let dt = 1.0 / crate::parameters::PHYSICS_TICKS_PER_SEC as f32 / wp.substeps.max(1) as f32;
+        let dt = 1.0 / crate::parameters::PHYSICS_TICKS_PER_SEC as f32 / wp.simulation.substeps.max(1) as f32;
 
         // (label, particles per axis) — blob footprints at the current default spacing
         // (counts = meters / spacing): 40x10x40 = 8x2x8 m at 0.20 = the production
@@ -2502,11 +2554,13 @@
             let surf_h = buf_f(cells_sq * 4);
             client.write(&pos_h, bytes(&posv));
             client.write(&vel_h, bytes(&vec![0.0; num * 4]));
-            client.write(&rho_prev_h, bytes(&vec![wp.fluid_density; num * 4]));
+            client.write(&rho_prev_h, bytes(&vec![wp.sph.fluid_density; num * 4]));
             client.write(&terr_h, bytes(&terrain));
 
             let mut p = WaterParticles {
                 num,
+                next_id: num as u32,
+                started: false,
                 capacity: num,
                 pos_a: pos_h.clone(),
                 pos_b: buf_f(num * 4),
@@ -2802,7 +2856,7 @@
                     c, CubeCount::Static(wgs(cells_sq), 1, 1), CubeDim::new_1d(dim),
                     BufferArg::from_raw_parts(splat_counts_h.clone(), cells_sq),
                     BufferArg::from_raw_parts(splat_h.clone(), cells_sq),
-                    wp.debug_count_scale, splat_cells,
+                    wp.debug.count_scale, splat_cells,
                 );
                 surface_clear::launch_unchecked::<u32>(
                     c, CubeCount::Static(wgs(cells_sq), 1, 1), CubeDim::new_1d(dim),
@@ -2824,15 +2878,15 @@
                     BufferArg::from_raw_parts(terr_h.clone(), tx * ty),
                     BufferArg::from_raw_parts(surf_h.clone(), cells_sq * 4),
                     crate::domain::SIZE_F32.x, splat_cells, tx, ty,
-                    SURFACE_MIN_Y, wp.surface_smooth,
+                    SURFACE_MIN_Y, wp.surface.smooth,
                 );
             });
-            // Real back-to-back tick: `wp.substeps` substeps under the production
+            // Real back-to-back tick: `wp.simulation.substeps` substeps under the production
             // scheduler (`sph_tick`: one grid build + one density pass per substep,
             // density/grid reused for the first force evaluation of the next substep)
             // + vis, one sync. One warm tick first so `eval_current` is set and the
             // timed ticks are the steady-state loop (not the priming evaluation).
-            let n_sub = wp.substeps.max(1) as usize;
+            let n_sub = wp.simulation.substeps.max(1) as usize;
             sph_tick(&client, &mut p, sph, dt, n_sub);
             bevy::tasks::block_on(client.sync()).unwrap();
             let t_tick = bench(&client, 4, |c| {
@@ -2963,6 +3017,8 @@
             client.write(&tn, cubecl::bytes::Bytes::from_bytes_vec(f32::as_bytes(&tdata).to_vec()));
             WaterParticles {
                 num,
+                next_id: num as u32,
+                started: false,
                 capacity: num,
                 pos_a: pos_h.clone(),
                 pos_b: alloc(pos.len()),
@@ -3178,6 +3234,8 @@
         let tdata = vec![0.0f32];
         let mut p = WaterParticles {
             num,
+            next_id: num as u32,
+            started: false,
             capacity,
             pos_a: filled(&pos),
             pos_b: filled(&zeros),
@@ -3512,4 +3570,172 @@
             max_abs < 1e-3,
             "cached pressure force diverged from the inline form: {max_abs:e}"
         );
+    }
+    /// Soil absorption on the GPU: probability reads the INPUT snapshot, absorbed
+    /// particles atomically add into the soil OUTPUT (one extra slot carries the count),
+    /// the survivor compaction stays dense and preserves stable ids, and saturated soil
+    /// absorbs nothing.
+    #[test]
+    fn soil_absorption_deposits_compacts_and_stops_at_saturation() {
+        let Some(client) = test_gpu_client() else {
+            eprintln!("no GPU adapter; soil absorption test skipped");
+            return;
+        };
+        if !test_gpu_has_f32_atomics() {
+            eprintln!("adapter lacks SHADER_FLOAT32_ATOMIC; soil absorption test skipped");
+            return;
+        }
+        let size = 4usize;
+        let n = size * size;
+        let num = 4usize;
+        let cap = 8usize;
+        let delta = 0.125f32;
+        let spacing = 0.2f32;
+        let buf_f = |data: &[f32]| {
+            let h = client.empty(data.len() * 4);
+            client.write(
+                &h,
+                cubecl::bytes::Bytes::from_bytes_vec(f32::as_bytes(data).to_vec()),
+            );
+            h
+        };
+        let soil = buf_f(&vec![0.0; n]);
+        let soil_out = buf_f(&vec![0.0; n + 1]);
+        // Two particles in ground contact (y = 0.01 above flat terrain), two high up.
+        let pos_vals = [
+            10.5, 0.01, 10.5, 0.0,
+            34.5, 0.01, 34.5, 1.0,
+            10.5, 5.0, 10.5, 2.0,
+            34.5, 5.0, 34.5, 3.0,
+        ];
+        let pos_src = buf_f(&pos_vals);
+        let pos_dst = buf_f(&vec![0.0; cap * 4]);
+        let vel_src = buf_f(&vec![0.0; cap * 4]);
+        let vel_dst = buf_f(&vec![0.0; cap * 4]);
+        let terrain = buf_f(&[0.0; 4]);
+        let flags = client.empty(cap * 4);
+        let scan = client.empty((cap + 1) * 4);
+        let totals = client.empty(4);
+        let offsets = client.empty(8);
+
+        let run_mark = |tick: u32| unsafe {
+            absorb_mark::launch_unchecked(
+                &client,
+                cubecl::prelude::CubeCount::Static(1, 1, 1),
+                cubecl::prelude::CubeDim::new_1d(64),
+                cubecl::prelude::BufferArg::from_raw_parts(pos_src.clone(), num),
+                cubecl::prelude::BufferArg::from_raw_parts(soil.clone(), n),
+                cubecl::prelude::BufferArg::from_raw_parts(soil_out.clone(), n),
+                cubecl::prelude::BufferArg::from_raw_parts(terrain.clone(), 4),
+                size,
+                4.0f32 / 64.0f32,
+                2usize,
+                2usize,
+                64.0f32,
+                num,
+                tick,
+                spacing,
+                0.5f32,
+                1000.0f32,
+                1.0f32,
+                1.0f32,
+                delta,
+                cubecl::prelude::BufferArg::from_raw_parts(flags.clone(), cap),
+            );
+        };
+
+        // Dry soil + large rate*dt: both touching particles absorb, high ones do not.
+        run_mark(1);
+        let fl = u32::from_bytes(&client.read_one_unchecked(flags.clone())).to_vec();
+        assert_eq!(&fl[..num], &[1, 1, 0, 0], "contact absorption flags");
+        let out = f32::from_bytes(&client.read_one_unchecked(soil_out.clone())).to_vec();
+        let deposited: f32 = out[..n].iter().sum();
+        assert!(
+            (deposited - 2.0 * delta).abs() < 1e-6,
+            "two absorbed particles must deposit 2*delta, got {deposited}"
+        );
+
+        // Prefix scan + survivor compaction (same kernel sequence as run_water).
+        unsafe {
+            grid_block_totals::launch_unchecked::<u32>(
+                &client,
+                cubecl::prelude::CubeCount::Static(1, 1, 1),
+                cubecl::prelude::CubeDim::new_1d(64),
+                cubecl::prelude::BufferArg::from_raw_parts(flags.clone(), num),
+                cubecl::prelude::BufferArg::from_raw_parts(totals.clone(), 1),
+                num,
+                64,
+                1,
+            );
+            grid_block_prefix::launch_unchecked::<u32>(
+                &client,
+                cubecl::prelude::CubeCount::Static(1, 1, 1),
+                cubecl::prelude::CubeDim::new_1d(1),
+                cubecl::prelude::BufferArg::from_raw_parts(totals.clone(), 1),
+                cubecl::prelude::BufferArg::from_raw_parts(offsets.clone(), 2),
+                1,
+            );
+            grid_inner_scan::launch_unchecked::<u32>(
+                &client,
+                cubecl::prelude::CubeCount::Static(1, 1, 1),
+                cubecl::prelude::CubeDim::new_1d(64),
+                cubecl::prelude::BufferArg::from_raw_parts(flags.clone(), num),
+                cubecl::prelude::BufferArg::from_raw_parts(offsets.clone(), 2),
+                cubecl::prelude::BufferArg::from_raw_parts(scan.clone(), cap + 1),
+                num,
+                64,
+            );
+            compact_particles::launch_unchecked(
+                &client,
+                cubecl::prelude::CubeCount::Static(1, 1, 1),
+                cubecl::prelude::CubeDim::new_1d(64),
+                cubecl::prelude::BufferArg::from_raw_parts(pos_src.clone(), num),
+                cubecl::prelude::BufferArg::from_raw_parts(vel_src.clone(), num),
+                cubecl::prelude::BufferArg::from_raw_parts(flags.clone(), cap),
+                cubecl::prelude::BufferArg::from_raw_parts(scan.clone(), cap + 1),
+                cubecl::prelude::BufferArg::from_raw_parts(pos_dst.clone(), cap),
+                cubecl::prelude::BufferArg::from_raw_parts(vel_dst.clone(), cap),
+                num,
+            );
+            pack_u32_into_f32::launch_unchecked(
+                &client,
+                cubecl::prelude::CubeCount::Static(1, 1, 1),
+                cubecl::prelude::CubeDim::new_1d(1),
+                cubecl::prelude::BufferArg::from_raw_parts(offsets.clone(), 2),
+                cubecl::prelude::BufferArg::from_raw_parts(soil_out.clone(), n + 1),
+                1,
+                n,
+            );
+            // Production path: copy the compacted survivors back into the live parity.
+            copy_particles::launch_unchecked(
+                &client,
+                cubecl::prelude::CubeCount::Static(1, 1, 1),
+                cubecl::prelude::CubeDim::new_1d(64),
+                cubecl::prelude::BufferArg::from_raw_parts(pos_dst.clone(), cap),
+                cubecl::prelude::BufferArg::from_raw_parts(vel_dst.clone(), cap),
+                cubecl::prelude::BufferArg::from_raw_parts(pos_src.clone(), cap),
+                cubecl::prelude::BufferArg::from_raw_parts(vel_src.clone(), cap),
+                num,
+            );
+        }
+        let out = f32::from_bytes(&client.read_one_unchecked(soil_out.clone())).to_vec();
+        assert_eq!(out[n], 2.0, "packed absorbed count must ride in the extra slot");
+        let packed = f32::from_bytes(&client.read_one_unchecked(pos_src.clone())).to_vec();
+        let ids: Vec<u32> = (0..2).map(|k| packed[k * 4 + 3] as u32).collect();
+        assert_eq!(ids, vec![2, 3], "compaction must keep the two high particles");
+
+        // Saturated snapshot: availability is 0, so nothing is absorbed and no deposit.
+        client.write(
+            &soil,
+            cubecl::bytes::Bytes::from_bytes_vec(f32::as_bytes(&vec![1.0f32; n]).to_vec()),
+        );
+        client.write(
+            &soil_out,
+            cubecl::bytes::Bytes::from_bytes_vec(f32::as_bytes(&vec![0.0f32; n + 1]).to_vec()),
+        );
+        run_mark(2);
+        let fl = u32::from_bytes(&client.read_one_unchecked(flags.clone())).to_vec();
+        assert!(fl[..num].iter().all(|&f| f == 0), "saturated soil absorbed water");
+        let out = f32::from_bytes(&client.read_one_unchecked(soil_out.clone())).to_vec();
+        assert!(out[..n].iter().all(|&v| v == 0.0), "saturated soil received deposit");
     }

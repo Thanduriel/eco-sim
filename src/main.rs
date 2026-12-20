@@ -80,6 +80,7 @@ fn main() {
         ))
         .insert_resource(terrain::FieldVisState::default())
         .insert_resource(gpu::FieldVisGpuData::default())
+        .insert_resource(diffusion::SoilGpu::default())
         .insert_resource(parameters::GeneralParameters::default())
         .insert_resource(terrain::TerrainAssets::default())
         .insert_resource(player_inputs::PickingMode::default())
@@ -104,9 +105,24 @@ fn main() {
         .add_systems(Update, hud::hud_system)
         .add_systems(Startup, cap_fixed_catchup)
         .add_systems(Update, player_inputs::general_actions_system)
-        .add_systems(FixedUpdate, organism::update_organisms_system)
-        .add_systems(FixedUpdate, organism::propagate_organisms_system)
-        .add_systems(FixedUpdate, diffusion::run_cubecl)
+        // One ordered soil/water tick:
+        //   CPU soil + organism edits -> upload/diffuse to GPU output -> SPH tick +
+        //   absorption (atomic deposits into output) + survivor compaction -> one
+        //   readback of soil + survivor count -> publish particle/surface streams.
+        // Organisms run first so their uptake is part of the snapshot and so they see
+        // the previous tick's soil output (the existing one-tick CPU-authoritative lag).
+        .add_systems(
+            FixedUpdate,
+            (
+                organism::update_organisms_system,
+                organism::propagate_organisms_system,
+                diffusion::prepare_soil,
+                water::physics::run_water,
+                diffusion::finalize_soil,
+                water::physics::publish_water,
+            )
+                .chain(),
+        )
 
         .run();
 }

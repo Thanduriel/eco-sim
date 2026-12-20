@@ -404,7 +404,7 @@ pub fn setup_terrain(
             depth_or_array_layers: 1,
         },
         TextureDimension::D2,
-        TextureFormat::Rgba32Float,
+        TextureFormat::R32Float,
         RenderAssetUsages::RENDER_WORLD | RenderAssetUsages::MAIN_WORLD,
     );
     field_vis_image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor::nearest());
