@@ -2461,14 +2461,11 @@ pub(super) fn surface_to_texels<F: Float + LaunchArg, I: Int + LaunchArg>(
     let surf = if enc > 0 {
         F::cast_from(maxes[i]) * F::new(0.001_f32) + surf_min
     } else {
-        // Uncovered cells do NOT collapse to y=0: the mesh's transition quads from the
-        // dilated ring (pool level) to this cell would otherwise stand as a near-
-        // vertical water-colored sheet above falling coasts (the "orthogonal plane at
-        // the coast"). Instead the vertex hugs the terrain just below it, so the
-        // transition runs UNDER the shore (a chord between the ring level and b - heel
-        // stays ~heel/2 below the terrain line) and the terrain clips it; the fragment
-        // discards these cells anyway (coverage == 0, the dry valley case).
-        b - F::new(0.1_f32)
+        // Uncovered cells carry the terrain bed height (coverage 0): the renderer's
+        // bed-aware height blend then brings the mesh smoothly down to the terrain at
+        // the shoreline instead of collapsing dry vertices to a sentinel below it
+        // (which turned the transition quads into triangle-sized cliffs at the coast).
+        b
     };
 
     // Depth only where the envelope covers the cell (and >= 0: an extension cell whose

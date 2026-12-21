@@ -106,6 +106,7 @@ pub fn setup_swe(
     mut commands: Commands,
     gpu_context: Res<gpu::GpuContext>,
     terrain_query: Query<&terrain::Terrain>,
+    terrain_assets: Res<terrain::TerrainAssets>,
     world: Res<domain::WorldConfig>,
     params: Res<parameters::GeneralParameters>,
     mut field_vis_gpu: ResMut<gpu::FieldVisGpuData>,
@@ -231,11 +232,24 @@ pub fn setup_swe(
             wave_speed: ws.wave_speed,
             // SWE floods broad shallow films; the shared depth-band rim foam would
             // render every thin region as an opaque white slab. Keep the SWE preview
-            // body-colored (depth-driven alpha), no foam.
+            // foam-free (foam_scale 0 in the sync too); flow speed still drives detail
+            // advection and caustics. Set `sync_surface_uniform(..., 1.0)` / raise foam
+            // to enable it.
             foam_strength: 0.0,
             foam_band: ws.foam_band,
+            absorption: ws.absorption,
+            scattering: ws.scattering,
+            refraction: ws.refraction,
+            detail_strength: ws.detail_strength,
+            detail_scale: ws.detail_scale,
+            detail_speed: ws.detail_speed,
+            caustics: ws.caustics,
+            flow_foam: ws.flow_foam,
+            foam_noise: ws.foam_noise,
+            shore_softness: ws.shore_softness,
         },
         surface_texture: surface_image,
+        detail_texture: terrain_assets.water_detail_image.clone(),
     });
     commands.spawn((
         Mesh3d(meshes.add(mesh)),

@@ -29,8 +29,10 @@ pub struct TerrainAssets {
     /// Colormap LUT (256 x 1, linear) sampled by the field visualization shader.
     pub color_lut_image: Handle<Image>,
     /// Rgba32Float texture holding the per-cell water surface stream
-    /// `[surface_height, depth, 0, 0]` (Phase 3 rendering; GPU-only copies).
+    /// `[surface_height, depth, coverage, flow_speed]` (water rendering; GPU-only copies).
     pub water_surface_image: Handle<Image>,
+    /// Tileable procedural water detail map (RG normal, B foam, A caustics).
+    pub water_detail_image: Handle<Image>,
 }
 
 /// Whether a field is defined on grid *vertices* (point values, interpolated smoothly
@@ -439,6 +441,10 @@ pub fn setup_terrain(
     );
     water_surface_image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor::nearest());
     terrain_assets.water_surface_image = images.add(water_surface_image);
+
+    // Procedural tileable water detail map (normal xy / foam noise / caustics).
+    terrain_assets.water_detail_image =
+        images.add(crate::water::render::build_water_detail_image());
 
     // Colormap LUT sampled by the shader (linear space to match `color_map::ColorMap`).
     terrain_assets.color_lut_image = images.add(build_field_color_lut());

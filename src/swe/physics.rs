@@ -713,11 +713,13 @@ pub fn launch_swe_absorb(
 }
 
 /// Converts the SWE state into the water-surface render stream: one `Rgba32Float` texel
-/// per cell `[surface_height, depth, coverage, 0]`. Cells deeper than `h_vis`
-/// ([`RENDER_MIN_DEPTH`]) carry `b + h` (the actual free surface) and coverage 1; cells
-/// at/below the static render threshold are pinned below the terrain with coverage 0 so
-/// thin numerical films never render as a sheet on slopes, while the shader's
-/// coverage-weighted sampling clips the shoreline geometrically against the terrain.
+/// per cell `[surface_height, depth, coverage, flow_speed]`. Cells deeper than `h_vis`
+/// ([`RENDER_MIN_DEPTH`]) carry `b + h` (the actual free surface), coverage 1 and the
+/// depth-averaged flow speed `|(hu, hv)| / h` in `.w` (used by the renderer for
+/// flow-aligned detail advection and flow foam); cells at/below the static render
+/// threshold store the terrain bed height with coverage 0 so thin numerical films never
+/// render as a sheet on slopes, while the shader's bed-aware height blend brings the
+/// mesh smoothly down to the terrain at the shoreline.
 pub fn launch_swe_to_texels(
     client: &Client,
     state: &SweState,
@@ -735,6 +737,8 @@ pub fn launch_swe_to_texels(
             CubeCount::Static(nx.div_ceil(dim as usize) as u32, ny.div_ceil(dim as usize) as u32, 1),
             CubeDim::new_2d(dim, dim),
             BufferArg::from_raw_parts(state.h.clone(), n),
+            BufferArg::from_raw_parts(state.hu.clone(), n),
+            BufferArg::from_raw_parts(state.hv.clone(), n),
             BufferArg::from_raw_parts(bed.clone(), n),
             BufferArg::from_raw_parts(texels.clone(), n * 4),
             nx,
@@ -747,6 +751,8 @@ pub fn launch_swe_to_texels(
 #[cube(launch_unchecked)]
 pub fn swe_to_texels_kernel<F: Float + LaunchArg>(
     h: &[F],
+    hu: &[F],
+    hv: &[F],
     bed: &[F],
     out: &mut [F],
     nx: usize,
@@ -763,13 +769,17 @@ pub fn swe_to_texels_kernel<F: Float + LaunchArg>(
     let b = bed[idx];
     let base = idx * 4;
     if h_i > h_vis {
+        let hu_i = hu[idx];
+        let hv_i = hv[idx];
+        let speed = (hu_i * hu_i + hv_i * hv_i).sqrt() / h_i.max(F::new(1.0e-4_f32));
         out[base] = b + h_i;
         out[base + 1] = h_i;
         out[base + 2] = F::new(1.0_f32);
+        out[base + 3] = speed;
     } else {
-        out[base] = b - F::new(0.1_f32);
+        out[base] = b;
         out[base + 1] = F::new(0.0_f32);
         out[base + 2] = F::new(0.0_f32);
+        out[base + 3] = F::new(0.0_f32);
     }
-    out[base + 3] = F::new(0.0_f32);
 }

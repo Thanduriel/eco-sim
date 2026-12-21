@@ -191,6 +191,10 @@ fn setup(
             .looking_at(Vec3::ZERO, Vec3::Y),
         CameraController::default(),
         Msaa::Off,
+        // Water refraction reads the opaque scene's depth prepass and the screen-space
+        // transmission texture (opaque color copied before the Transmissive3d pass).
+        bevy::core_pipeline::prepass::DepthPrepass,
+        pbr::ScreenSpaceTransmission::default(),
         pbr::ScreenSpaceAmbientOcclusion {
             quality_level: pbr::ScreenSpaceAmbientOcclusionQualityLevel::Low,
             radius: 0.5 * 1.457,

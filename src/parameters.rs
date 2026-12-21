@@ -277,51 +277,97 @@ pub struct WaterSurfaceParameters {
     /// cell jumps average out over ~2-3 ticks, killing the shimmer).
     #[egui_probe(range = 0.0..=1.0 by 0.01)]
     pub smooth: f32,
-    /// Fresnel sky-tint strength (0 = off; blend toward the sky reflection tint at
-    /// grazing angles — "calm realistic", 0.22 default: strong enough to read as a
-    /// sheen, not a white wash).
-    #[egui_probe(range = 0.0..=1.0 by 0.01)]
-    pub fresnel: f32,
-    /// Sun-glint strength (Blinn-Phong specular on the shaded normal).
+    /// Fresnel reflection strength (0 = off; 1 = physical Schlick F0 = 0.02 for water).
     #[egui_probe(range = 0.0..=2.0 by 0.01)]
+    pub fresnel: f32,
+    /// Sun-glint strength (physical GGX specular on the shaded normal).
+    #[egui_probe(range = 0.0..=4.0 by 0.01)]
     pub specular: f32,
-    /// Specular exponent (higher = tighter, brighter glint).
-    #[egui_probe(range = 1.0..=512.0 by 1.0)]
+    /// Specular tightness (higher = tighter, brighter sun glint; converted to a GGX
+    /// roughness `sqrt(2 / (spec_power + 2))`).
+    #[egui_probe(range = 1.0..=2048.0 by 1.0)]
     pub spec_power: f32,
-    /// Ripple slope amplitude (normal-only perturbation — the geometry stays on the sim
-    /// surface; thin films stay flat via the depth gate).
+    /// Large-swell slope amplitude (normal-only perturbation — the geometry stays on the
+    /// sim surface; thin films stay flat via the depth gate).
     #[egui_probe(range = 0.0..=1.0 by 0.005)]
     pub wave_amplitude: f32,
-    /// Ripple wavelength (m).
+    /// Large-swell wavelength (m).
     #[egui_probe(range = 0.1..=20.0 by 0.1)]
     pub wave_size: f32,
-    /// Ripple phase speed (m/s; slow drift for calm water).
+    /// Large-swell phase speed (m/s; slow drift for calm water).
     #[egui_probe(range = 0.0..=10.0 by 0.05)]
     pub wave_speed: f32,
-    /// Rim-foam strength (0 = off).
+    /// Shore/rim foam strength (0 = off).
     #[egui_probe(range = 0.0..=1.0 by 0.01)]
     pub foam: f32,
-    /// Rim-foam depth band (m; foam spans depth [0, band]).
+    /// Shore/rim foam depth band (m; foam spans depth [0, band]).
     #[egui_probe(range = 0.0..=2.0 by 0.01)]
     pub foam_band: f32,
+    /// How strongly water absorbs light with depth (Beer-Lambert extinction; larger =
+    /// clearer-to-murkier transition and stronger red absorption -> turquoise).
+    #[egui_probe(range = 0.0..=5.0 by 0.01)]
+    pub absorption: f32,
+    /// Ambient/sky in-scattering strength of the water body (how milky/turquoise deep
+    /// water reads instead of just darkened refraction).
+    #[egui_probe(range = 0.0..=2.0 by 0.01)]
+    pub scattering: f32,
+    /// Screen-space refraction thickness scale (0 = no refraction; 0.3 = apparent
+    /// thickness 0.3 * depth). Uses Snell's law against the detailed normal and falls
+    /// back to the unrefracted scene at foreground / screen-edge hits.
+    #[egui_probe(range = 0.0..=2.0 by 0.01)]
+    pub refraction: f32,
+    /// Procedural detail-normal slope strength (dual scrolling wave texture).
+    #[egui_probe(range = 0.0..=1.0 by 0.005)]
+    pub detail_strength: f32,
+    /// World size (m) of one detail-texture tile.
+    #[egui_probe(range = 0.25..=20.0 by 0.05)]
+    pub detail_scale: f32,
+    /// Detail-texture scroll speed (tiles/s for the primary drift).
+    #[egui_probe(range = 0.0..=4.0 by 0.01)]
+    pub detail_speed: f32,
+    /// Animated caustic network strength projected onto the refracted bed.
+    #[egui_probe(range = 0.0..=2.0 by 0.01)]
+    pub caustics: f32,
+    /// Flow-speed foam strength (SWE exports flow speed in the stream's w channel).
+    #[egui_probe(range = 0.0..=2.0 by 0.01)]
+    pub flow_foam: f32,
+    /// Noise threshold/contrast for breaking up foam and caustic patterns.
+    #[egui_probe(range = 0.0..=1.0 by 0.01)]
+    pub foam_noise: f32,
+    /// Vertical world-space feather (m) for the soft shoreline intersection against the
+    /// terrain depth prepass. On the water side of the contact (clearance from 0 to
+    /// -this distance) the water fades smoothly to zero presence, hiding the geometric
+    /// contact line without extra resolution (0 = hard clip).
+    #[egui_probe(range = 0.0..=0.5 by 0.005)]
+    pub shore_softness: f32,
 }
 
 impl Default for WaterSurfaceParameters {
     fn default() -> Self {
         Self {
             depth_scale: 4.0,
-            edge_band: 0.1,
-            base_alpha: 0.30,
-            deep_alpha: 0.85,
+            edge_band: 0.06,
+            base_alpha: 0.18,
+            deep_alpha: 0.80,
             smooth: 0.5,
-            fresnel: 0.22,
-            specular: 0.6,
-            spec_power: 96.0,
-            wave_amplitude: 0.05,
+            fresnel: 1.0,
+            specular: 1.0,
+            spec_power: 256.0,
+            wave_amplitude: 0.035,
             wave_size: 3.0,
             wave_speed: 1.2,
             foam: 0.75,
-            foam_band: 0.6,
+            foam_band: 0.5,
+            absorption: 0.8,
+            scattering: 0.3,
+            refraction: 0.6,
+            detail_strength: 0.22,
+            detail_scale: 2.5,
+            detail_speed: 0.22,
+            caustics: 0.45,
+            flow_foam: 0.3,
+            foam_noise: 0.55,
+            shore_softness: 0.08,
         }
     }
 }
