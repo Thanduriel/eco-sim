@@ -197,18 +197,23 @@ impl Default for WaterSphParameters {
 #[derive(EguiProbe, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WaterAbsorptionParameters {
-    /// Absorb water particles that touch the terrain into the soil-moisture field.
+    /// Absorb water from both the SPH particles and the shallow-water (SWE) field into
+    /// the soil-moisture field.
     pub enabled: bool,
-    /// Absorption rate (1/s) per particle in contact with the ground when the soil is
-    /// completely dry. The per-tick probability is `1 - exp(-rate * availability / 60)`,
-    /// where `availability = clamp(1 - saturation, 0, 1)^curve`.
+    /// Absorption rate (1/s) at full dry-soil availability. SPH uses it as the per-tick
+    /// absorption probability `1 - exp(-rate * availability / 60)` for particles in
+    /// ground contact; SWE removes the fraction
+    /// `1 - exp(-rate * availability / 60)` of each wet cell's depth per tick.
+    /// `availability = clamp(1 - saturation, 0, 1)^curve` is sampled from the
+    /// start-of-tick soil snapshot in both cases.
     #[egui_probe(range = 0.0..=10.0 by 0.01)]
     pub rate: f32,
     /// Exponent of the dry-soil availability curve (1 = linear in saturation deficit).
     #[egui_probe(range = 0.25..=4.0 by 0.05)]
     pub curve: f32,
-    /// Ground-contact distance in particle spacings. A particle is in contact when its
-    /// distance above the bilinear terrain is at most this many spacings.
+    /// SPH-only ground-contact distance in particle spacings. A particle is in contact
+    /// when its distance above the bilinear terrain is at most this many spacings.
+    /// SWE water is depth-averaged on the bed, so all wet cells are in contact.
     #[egui_probe(range = 0.05..=2.0 by 0.05)]
     pub contact_band: f32,
 }

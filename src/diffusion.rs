@@ -122,8 +122,8 @@ impl SoilGpu {
 
 /// FixedUpdate stage 1: upload the CPU-authoritative soil field and produce this tick's
 /// soil output (diffusion, or a plain copy when diffusion is disabled). Runs before the
-/// water tick so absorption can use `input` as its probability snapshot and atomically
-/// add into `output` after diffusion has finished writing it.
+/// SWE/SPH ticks so both absorbers use `input` as their probability snapshot and
+/// atomically add into `output` after diffusion has finished writing it.
 pub fn prepare_soil(
     time: Res<Time>,
     mut surface_query: Query<&mut terrain::Surface>,
@@ -132,8 +132,8 @@ pub fn prepare_soil(
     mut soil_gpu: ResMut<SoilGpu>,
 ) {
     let diffusion_on = params.ground.soil_water.is_active;
-    // Absorption without the device feature is skipped in `run_water`, so it does not
-    // need an output buffer either. (Diffusion still runs normally.)
+    // Absorption without the device feature is skipped in `run_swe`/`run_water`, so it
+    // does not need an output buffer either. (Diffusion still runs normally.)
     let absorption_on = params.water.is_active
         && params.water.absorption.enabled
         && gpu_context.supports_f32_atomics;
@@ -202,10 +202,10 @@ pub fn prepare_soil(
     bufs.prepared = true;
 }
 
-/// FixedUpdate stage 3: read this tick's soil output (including water deposits) back to
-/// the CPU, update the live water particle count from the packed compaction total,
-/// regenerate the soil-visualization texels and publish the GPU buffer for rendering.
-/// One readback covers both the field and the particle count.
+/// FixedUpdate stage 3: read this tick's soil output (including SPH and SWE water
+/// deposits) back to the CPU, update the live water particle count from the packed
+/// compaction total, regenerate the soil-visualization texels and publish the GPU buffer
+/// for rendering. One readback covers both the field and the particle count.
 pub fn finalize_soil(
     mut surface_query: Query<&mut terrain::Surface>,
     gpu_context: Res<gpu::GpuContext>,

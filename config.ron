@@ -3,7 +3,7 @@
 // `startup` is consumed during Bevy's Startup schedule (terrain, field grids, GPU
 // buffers, initial water body). Changes require restarting the app. Set any
 // `blob_size` dimension to 0 to start with no initial SPH blob (the stream brush still
-// works; the SWE preview pool shares the same footprint and also starts empty).
+// works; the SWE preview pool uses the x/z extents of `blob_size`).
 //
 // `runtime` is live-tunable via the F4 panel. Any omitted field falls back to its
 // default, so this file may be shortened to just the settings you want to override.

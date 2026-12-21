@@ -114,9 +114,10 @@ fn main() {
         .add_systems(Startup, cap_fixed_catchup)
         .add_systems(Update, player_inputs::general_actions_system)
         // One ordered soil/water tick:
-        //   CPU soil + organism edits -> upload/diffuse to GPU output -> SPH tick +
-        //   absorption (atomic deposits into output) + survivor compaction -> one
-        //   readback of soil + survivor count -> publish particle/surface streams.
+        //   CPU soil + organism edits -> upload/diffuse to GPU output -> SWE tick +
+        //   absorption, SPH tick + absorption + survivor compaction (atomic deposits
+        //   into the same output) -> one readback of soil + survivor count -> publish
+        //   particle/surface streams.
         // Organisms run first so their uptake is part of the snapshot and so they see
         // the previous tick's soil output (the existing one-tick CPU-authoritative lag).
         .add_systems(

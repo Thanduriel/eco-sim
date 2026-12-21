@@ -752,3 +752,169 @@ fn cfl_substep_rule_scales_with_dx_and_speed_and_respects_cap() {
 }
 
 
+
+// ---------------------------------------------------------------------------
+// 10. Soil absorption: exponential wetting, mass-conserving soil deposits,
+// momentum rescaling, availability curve and saturation cutoff.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn swe_absorption_deposits_into_soil_conserves_mass_and_stops_at_saturation() {
+    let _gpu_guard = crate::test_util::lock_gpu();
+    let Some(client) = crate::test_util::test_gpu_client() else {
+        eprintln!("no GPU adapter; SWE absorption test skipped");
+        return;
+    };
+    if !crate::test_util::test_gpu_has_f32_atomics() {
+        eprintln!("adapter lacks SHADER_FLOAT32_ATOMIC; SWE absorption test skipped");
+        return;
+    }
+    let nx = 4usize;
+    let ny = 4usize;
+    let world = 4.0f32;
+    let dx = world / nx as f32;
+    let n = nx * ny;
+    // Soil finer than the SWE grid so an absorbed cell has to spread its volume over
+    // several overlapping soil nodes.
+    let soil_size = 8usize;
+    let soil_n = soil_size * soil_size;
+    let soil_h = world / soil_size as f32;
+    let soil_depth = 2.0f32;
+    let soil_porosity = 0.4f32;
+    let rate = 60.0f32;
+    let dt = 1.0f32 / 60.0f32;
+    let h0 = vec![1.0f32; n];
+    let hu0 = vec![2.0f32; n];
+    let hv0 = vec![-1.0f32; n];
+    let state = SweState {
+        h: upload(&client, &h0),
+        hu: upload(&client, &hu0),
+        hv: upload(&client, &hv0),
+    };
+    let soil_in = upload(&client, &vec![0.0f32; soil_n]);
+    let soil_out = upload(&client, &vec![0.0f32; soil_n + 1]);
+
+    let sync = || bevy::tasks::block_on(client.sync()).unwrap();
+
+    // Dry soil, full rate: fraction = 1 - exp(-rate * dt).
+    launch_swe_absorb(
+        &client,
+        &state,
+        &soil_in,
+        &soil_out,
+        nx,
+        ny,
+        dx,
+        soil_size,
+        soil_h,
+        soil_depth,
+        soil_porosity,
+        world,
+        rate,
+        1.0,
+        dt,
+        H_DRY,
+    );
+    sync();
+    let h1 = download(&client, &state.h);
+    let hu1 = download(&client, &state.hu);
+    let hv1 = download(&client, &state.hv);
+    let fraction = 1.0 - (-(rate * dt)).exp();
+    let expected_h = 1.0 - fraction;
+    for i in 0..n {
+        assert!(
+            (h1[i] - expected_h).abs() < 1e-4,
+            "cell {i}: h={} expected {expected_h}",
+            h1[i]
+        );
+        // Momentum scales with depth: velocity is preserved while the cell stays wet.
+        assert!((hu1[i] / h1[i] - 2.0).abs() < 1e-4, "cell {i}: u changed");
+        assert!((hv1[i] / h1[i] + 1.0).abs() < 1e-4, "cell {i}: v changed");
+    }
+    let out1 = download(&client, &soil_out);
+    assert!(out1[..soil_n].iter().all(|v| v.is_finite() && *v >= 0.0));
+    let soil_capacity = (soil_h * soil_h * soil_depth * soil_porosity) as f64;
+    let deposited_volume: f64 = out1[..soil_n].iter().map(|&v| v as f64).sum::<f64>() * soil_capacity;
+    let removed_volume: f64 = h0
+        .iter()
+        .zip(h1.iter())
+        .map(|(&a, &b)| (a - b) as f64)
+        .sum::<f64>()
+        * (dx as f64)
+        * (dx as f64);
+    assert!(
+        (deposited_volume - removed_volume).abs() <= 1e-4 * removed_volume.max(1e-9),
+        "soil deposit volume {deposited_volume} != removed SWE volume {removed_volume}"
+    );
+
+    // Saturated snapshot: availability is 0, so depth and momentum stay untouched and
+    // nothing is deposited.
+    client.write(&soil_in, bytes(&vec![1.0f32; soil_n]));
+    client.write(&soil_out, bytes(&vec![0.0f32; soil_n + 1]));
+    client.write(&state.h, bytes(&h0));
+    client.write(&state.hu, bytes(&hu0));
+    client.write(&state.hv, bytes(&hv0));
+    launch_swe_absorb(
+        &client,
+        &state,
+        &soil_in,
+        &soil_out,
+        nx,
+        ny,
+        dx,
+        soil_size,
+        soil_h,
+        soil_depth,
+        soil_porosity,
+        world,
+        rate,
+        1.0,
+        dt,
+        H_DRY,
+    );
+    sync();
+    let h2 = download(&client, &state.h);
+    let hu2 = download(&client, &state.hu);
+    let hv2 = download(&client, &state.hv);
+    let out2 = download(&client, &soil_out);
+    assert!(h2.iter().all(|&v| (v - 1.0).abs() < 1e-6), "saturated soil absorbed SWE water");
+    assert!(hu2.iter().all(|&v| (v - 2.0).abs() < 1e-6));
+    assert!(hv2.iter().all(|&v| (v + 1.0).abs() < 1e-6));
+    assert!(out2[..soil_n].iter().all(|&v| v == 0.0), "saturated soil received deposit");
+
+    // Half-saturated soil with curve = 2: availability = 0.25.
+    client.write(&soil_in, bytes(&vec![0.5f32; soil_n]));
+    client.write(&soil_out, bytes(&vec![0.0f32; soil_n + 1]));
+    client.write(&state.h, bytes(&h0));
+    client.write(&state.hu, bytes(&hu0));
+    client.write(&state.hv, bytes(&hv0));
+    launch_swe_absorb(
+        &client,
+        &state,
+        &soil_in,
+        &soil_out,
+        nx,
+        ny,
+        dx,
+        soil_size,
+        soil_h,
+        soil_depth,
+        soil_porosity,
+        world,
+        rate,
+        2.0,
+        dt,
+        H_DRY,
+    );
+    sync();
+    let h3 = download(&client, &state.h);
+    let expected_partial = 1.0 - (-(rate * 0.25 * dt)).exp();
+    for i in 0..n {
+        assert!(
+            (h3[i] - (1.0 - expected_partial)).abs() < 1e-4,
+            "curve test cell {i}: h={} expected {}",
+            h3[i],
+            1.0 - expected_partial
+        );
+    }
+}

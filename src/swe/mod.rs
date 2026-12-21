@@ -256,14 +256,17 @@ pub fn setup_swe(
     });
 }
 
-/// `FixedUpdate` SWE step: explicit substepped finite-volume update, then publish the
-/// surface texels for the renderer. No CPU readbacks. Runs on the same fixed tick as the
-/// rest of the simulation; the substep count is derived from the configurable max CFL
-/// (`swe.max_cfl`, hard-capped by `swe.max_substeps`).
+/// `FixedUpdate` SWE step: explicit substepped finite-volume update, optional soil
+/// absorption (same rate/availability law and soil snapshot/deposit buffers as SPH), then
+/// publish the surface texels for the renderer. No CPU readbacks. Runs on the same fixed
+/// tick as the rest of the simulation; the substep count is derived from the configurable
+/// max CFL (`swe.max_cfl`, hard-capped by `swe.max_substeps`).
 pub fn run_swe(
     params: Res<parameters::GeneralParameters>,
     gpu_context: Res<gpu::GpuContext>,
+    world: Res<domain::WorldConfig>,
     mut swe_gpu: ResMut<SweGpu>,
+    mut soil_gpu: ResMut<crate::diffusion::SoilGpu>,
     mut field_vis_gpu: ResMut<gpu::FieldVisGpuData>,
     mut warmup: Local<u32>,
 ) {
@@ -315,6 +318,42 @@ pub fn run_swe(
     }
 
     let current = if grid.current_is_b { &grid.b } else { &grid.a };
+
+    // Soil absorption: once per physics tick (not per substep), so the exponential
+    // wetting rate does not depend on the auto-scaled substep count. Every wet SWE cell
+    // is in contact with the bed; the fraction reads the uploaded soil INPUT snapshot
+    // and atomically deposits the removed water volume into the diffused OUTPUT buffer
+    // (shared with SPH absorption; `finalize_soil` reads both back in one sync).
+    if wp.absorption.enabled && gpu_context.supports_f32_atomics {
+        let ground = &params.ground;
+        if let Some(bufs) = soil_gpu.buffers.as_mut() {
+            if bufs.prepared
+                && bufs.size_x == bufs.size_y
+                && ground.soil_depth > 0.0
+                && ground.soil_porosity > 0.0
+            {
+                physics::launch_swe_absorb(
+                    client,
+                    current,
+                    &bufs.input,
+                    &bufs.output,
+                    grid.nx,
+                    grid.ny,
+                    grid.dx,
+                    bufs.size_x,
+                    bufs.h,
+                    ground.soil_depth,
+                    ground.soil_porosity,
+                    world.size_f32(),
+                    wp.absorption.rate,
+                    wp.absorption.curve,
+                    1.0 / parameters::PHYSICS_TICKS_PER_SEC as f32,
+                    H_DRY,
+                );
+            }
+        }
+    }
+
     physics::launch_swe_to_texels(
         client,
         current,

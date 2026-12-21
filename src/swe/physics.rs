@@ -386,6 +386,212 @@ pub fn swe_step_kernel<F: Float + LaunchArg>(
     hv_out[idx] = hv_new;
 }
 
+/// Absorbs SWE water into the soil-moisture field in place.
+///
+/// Shallow water is depth-averaged and sits on the bed, so every wet cell is in
+/// contact. The wetting/drying rate uses the same per-tick exponential law and
+/// start-of-tick soil snapshot as SPH absorption:
+/// `fraction = 1 - exp(-rate * clamp(1 - S, 0, 1)^curve * dt_tick)`.
+/// The absorbed volume (`absorbed_depth * dx²`) is distributed over the overlapping
+/// soil-node cells by area (atomic adds into the diffused soil output), so mass is
+/// conserved for any SWE/soil resolution ratio. Momentum is rescaled with depth
+/// (velocity preserved); cells dropping below `h_dry` zero their momentum.
+#[cube(launch_unchecked)]
+pub fn swe_absorb_kernel(
+    h: &mut [f32],
+    hu: &mut [f32],
+    hv: &mut [f32],
+    soil_in: &[f32],
+    soil_out: &[Atomic<f32>],
+    nx: usize,
+    ny: usize,
+    dx: f32,
+    soil_size: usize,
+    soil_inv_h: f32,
+    world_size: f32,
+    rate: f32,
+    curve: f32,
+    dt_tick: f32,
+    soil_delta_scale: f32,
+    h_dry: f32,
+) {
+    let x = ABSOLUTE_POS_X as usize;
+    let y = ABSOLUTE_POS_Y as usize;
+    if x >= nx || y >= ny {
+        terminate!();
+    }
+    let idx = x + y * nx;
+    let hi = h[idx];
+    if !(hi > h_dry) {
+        terminate!();
+    }
+    let wx = (x as f32 + f32::new(0.5_f32)) * dx;
+    let wz = (y as f32 + f32::new(0.5_f32)) * dx;
+
+    // Bilinear soil-moisture (saturation) sample at the cell centre.
+    let sx = clamp(
+        wx * soil_inv_h,
+        f32::new(0.0_f32),
+        f32::cast_from((soil_size - 1) as f32),
+    );
+    let sz = clamp(
+        wz * soil_inv_h,
+        f32::new(0.0_f32),
+        f32::cast_from((soil_size - 1) as f32),
+    );
+    let ix0 = usize::cast_from(sx.floor());
+    let iz0 = usize::cast_from(sz.floor());
+    let ix1 = (ix0 + 1).min(soil_size - 1);
+    let iz1 = (iz0 + 1).min(soil_size - 1);
+    let tx = sx - f32::cast_from(ix0 as f32);
+    let tz = sz - f32::cast_from(iz0 as f32);
+    let m00 = soil_in[ix0 + iz0 * soil_size];
+    let m10 = soil_in[ix1 + iz0 * soil_size];
+    let m01 = soil_in[ix0 + iz1 * soil_size];
+    let m11 = soil_in[ix1 + iz1 * soil_size];
+    let s = (m00 * (f32::new(1.0_f32) - tx) + m10 * tx) * (f32::new(1.0_f32) - tz)
+        + (m01 * (f32::new(1.0_f32) - tx) + m11 * tx) * tz;
+
+    let avail = clamp(
+        f32::new(1.0_f32) - s,
+        f32::new(0.0_f32),
+        f32::new(1.0_f32),
+    );
+    let availability = avail.powf(curve);
+    let fraction = f32::new(1.0_f32) - (-(rate * availability * dt_tick)).exp();
+    let absorbed_depth = hi * fraction;
+    let h_new = hi - absorbed_depth;
+
+    h[idx] = h_new;
+    if h_new > h_dry {
+        let scale = h_new / hi;
+        hu[idx] = hu[idx] * scale;
+        hv[idx] = hv[idx] * scale;
+    } else {
+        hu[idx] = f32::new(0.0_f32);
+        hv[idx] = f32::new(0.0_f32);
+    }
+
+    if absorbed_depth > f32::new(0.0_f32) {
+        // Spread the absorbed volume across the soil-node cells (Voronoi cells around
+        // the grid nodes, clamped to the world at both edges) overlapping this SWE cell.
+        let soil_h = f32::new(1.0_f32) / soil_inv_h;
+        let half = f32::new(0.5_f32) * dx;
+        let xlo = wx - half;
+        let xhi = wx + half;
+        let zlo = wz - half;
+        let zhi = wz + half;
+        let last = f32::cast_from((soil_size - 1) as f32);
+        let mut bx0 = usize::cast_from(clamp(
+            (xlo * soil_inv_h + f32::new(0.5_f32)).floor(),
+            f32::new(0.0_f32),
+            last,
+        ));
+        let bx1 = usize::cast_from(clamp(
+            (xhi * soil_inv_h + f32::new(0.5_f32)).floor(),
+            f32::new(0.0_f32),
+            last,
+        ));
+        while bx0 <= bx1 {
+            let nx_lo = if bx0 == 0 {
+                f32::new(0.0_f32)
+            } else {
+                (f32::cast_from(bx0 as f32) - f32::new(0.5_f32)) * soil_h
+            };
+            let nx_hi = if bx0 == soil_size - 1 {
+                world_size
+            } else {
+                (f32::cast_from(bx0 as f32) + f32::new(0.5_f32)) * soil_h
+            };
+            let ox = xhi.min(nx_hi) - xlo.max(nx_lo);
+            if ox > f32::new(0.0_f32) {
+                let mut bz0 = usize::cast_from(clamp(
+                    (zlo * soil_inv_h + f32::new(0.5_f32)).floor(),
+                    f32::new(0.0_f32),
+                    last,
+                ));
+                let bz1 = usize::cast_from(clamp(
+                    (zhi * soil_inv_h + f32::new(0.5_f32)).floor(),
+                    f32::new(0.0_f32),
+                    last,
+                ));
+                while bz0 <= bz1 {
+                    let nz_lo = if bz0 == 0 {
+                        f32::new(0.0_f32)
+                    } else {
+                        (f32::cast_from(bz0 as f32) - f32::new(0.5_f32)) * soil_h
+                    };
+                    let nz_hi = if bz0 == soil_size - 1 {
+                        world_size
+                    } else {
+                        (f32::cast_from(bz0 as f32) + f32::new(0.5_f32)) * soil_h
+                    };
+                    let oz = zhi.min(nz_hi) - zlo.max(nz_lo);
+                    if oz > f32::new(0.0_f32) {
+                        let delta_s = absorbed_depth * ox * oz * soil_delta_scale;
+                        soil_out[bx0 + bz0 * soil_size].fetch_add(delta_s);
+                    }
+                    bz0 = bz0 + 1;
+                }
+            }
+            bx0 = bx0 + 1;
+        }
+    }
+}
+
+/// Launches [`swe_absorb_kernel`] on the live SWE state (f32-atomic backends only).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_swe_absorb(
+    client: &Client,
+    state: &SweState,
+    soil_in: &Handle,
+    soil_out: &Handle,
+    nx: usize,
+    ny: usize,
+    dx: f32,
+    soil_size: usize,
+    soil_h: f32,
+    soil_depth: f32,
+    soil_porosity: f32,
+    world_size: f32,
+    rate: f32,
+    curve: f32,
+    dt_tick: f32,
+    h_dry: f32,
+) {
+    let n = nx * ny;
+    let dim = 16u32;
+    let soil_inv_h = 1.0 / soil_h;
+    let soil_delta_scale = 1.0 / (soil_h * soil_h * soil_depth * soil_porosity);
+    unsafe {
+        swe_absorb_kernel::launch_unchecked(
+            client,
+            CubeCount::Static(
+                nx.div_ceil(dim as usize) as u32,
+                ny.div_ceil(dim as usize) as u32,
+                1,
+            ),
+            CubeDim::new_2d(dim, dim),
+            BufferArg::from_raw_parts(state.h.clone(), n),
+            BufferArg::from_raw_parts(state.hu.clone(), n),
+            BufferArg::from_raw_parts(state.hv.clone(), n),
+            BufferArg::from_raw_parts(soil_in.clone(), soil_size * soil_size),
+            BufferArg::from_raw_parts(soil_out.clone(), soil_size * soil_size + 1),
+            nx,
+            ny,
+            f32::new(dx),
+            soil_size,
+            f32::new(soil_inv_h),
+            f32::new(world_size),
+            f32::new(rate),
+            f32::new(curve),
+            f32::new(dt_tick),
+            f32::new(soil_delta_scale),
+            f32::new(h_dry),
+        );
+    }
+}
+
 /// Converts the SWE state into the water-surface render stream: one `Rgba32Float` texel
 /// per cell `[surface_height, depth, coverage, 0]`. Cells deeper than `h_vis`
 /// ([`RENDER_MIN_DEPTH`]) carry `b + h` (the actual free surface) and coverage 1; cells
