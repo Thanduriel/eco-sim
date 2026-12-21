@@ -385,6 +385,14 @@ pub struct SweParameters {
     pub max_substeps: u32,
     /// Render the SWE surface plane (preview; the SPH water stays separate).
     pub preview: bool,
+    /// SWE stream brush (key 4 + hold right mouse): depth (m) added per second to
+    /// every cell whose centre lies inside the brush disc. The flow is volumetric
+    /// (the cell count scales with resolution), analogous to the SPH particle brush.
+    #[egui_probe(range = 0.0..=10.0 by 0.05)]
+    pub spawn_rate: f32,
+    /// SWE stream brush: disc radius (m) around the terrain raycast point.
+    #[egui_probe(range = 0.05..=5.0 by 0.05)]
+    pub spawn_radius: f32,
 }
 
 impl Default for SweParameters {
@@ -395,6 +403,8 @@ impl Default for SweParameters {
             max_cfl: 0.45,
             max_substeps: 64,
             preview: true,
+            spawn_rate: 0.5,
+            spawn_radius: 0.5,
         }
     }
 }

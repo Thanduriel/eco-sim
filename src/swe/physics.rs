@@ -386,6 +386,126 @@ pub fn swe_step_kernel<F: Float + LaunchArg>(
     hv_out[idx] = hv_new;
 }
 
+/// Manual stream brush for the SWE preview: adds `depth_add` uniformly to every
+/// cell whose centre lies within `radius` of `(center_x, center_z)`. Water is
+/// added at rest (momentum is left unchanged), matching the SPH stream brush
+/// spawning particles with zero velocity. The host computes the exact cell
+/// window from the circle; the kernel only tests the centre distance. Out-of-
+/// range positions are clipped and never written.
+#[cube(launch_unchecked)]
+pub fn swe_add_water_kernel(
+    h: &mut [f32],
+    hu: &mut [f32],
+    hv: &mut [f32],
+    nx: usize,
+    ny: usize,
+    x0: usize,
+    y0: usize,
+    width: usize,
+    height: usize,
+    dx: f32,
+    center_x: f32,
+    center_z: f32,
+    radius: f32,
+    depth_add: f32,
+    h_dry: f32,
+) {
+    let lx = ABSOLUTE_POS_X as usize;
+    let ly = ABSOLUTE_POS_Y as usize;
+    if lx >= width || ly >= height {
+        terminate!();
+    }
+    let x = x0 + lx;
+    let y = y0 + ly;
+    if x >= nx || y >= ny {
+        terminate!();
+    }
+    let wx = (x as f32 + 0.5_f32) * dx;
+    let wz = (y as f32 + 0.5_f32) * dx;
+    let ddx = wx - center_x;
+    let ddz = wz - center_z;
+    if ddx * ddx + ddz * ddz <= radius * radius {
+        let idx = x + y * nx;
+        let h_old = h[idx];
+        h[idx] = h_old + depth_add;
+        // Pouring at rest: existing flow keeps its momentum (new water adds no
+        // momentum), while a previously dry cell starts from zero discharge.
+        if h_old <= h_dry {
+            hu[idx] = 0.0_f32;
+            hv[idx] = 0.0_f32;
+        }
+    }
+}
+
+/// Launches [`swe_add_water_kernel`] on the live SWE state. The host clamps the
+/// brush to the grid and skips zero-area/zero-depth calls. Injection is
+/// additive mass only: existing momentum is untouched and newly wetted dry
+/// cells stay at rest (zero discharge).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_swe_add_water(
+    client: &Client,
+    state: &SweState,
+    nx: usize,
+    ny: usize,
+    dx: f32,
+    center_x: f32,
+    center_z: f32,
+    radius: f32,
+    depth_add: f32,
+    h_dry: f32,
+) {
+    if !(radius > 0.0)
+        || !(depth_add > 0.0)
+        || !radius.is_finite()
+        || !depth_add.is_finite()
+        || !center_x.is_finite()
+        || !center_z.is_finite()
+        || !dx.is_finite()
+        || dx <= 0.0
+        || nx == 0
+        || ny == 0
+    {
+        return;
+    }
+    let n = nx * ny;
+    let gx0 = ((center_x - radius) / dx - 0.5_f32).floor();
+    let gx1 = ((center_x + radius) / dx - 0.5_f32).ceil();
+    let gz0 = ((center_z - radius) / dx - 0.5_f32).floor();
+    let gz1 = ((center_z + radius) / dx - 0.5_f32).ceil();
+    if gx1 < 0.0 || gz1 < 0.0 || gx0 > (nx - 1) as f32 || gz0 > (ny - 1) as f32 {
+        return;
+    }
+    let x0 = gx0.max(0.0) as usize;
+    let x1 = gx1.min((nx - 1) as f32) as usize;
+    let y0 = gz0.max(0.0) as usize;
+    let y1 = gz1.min((ny - 1) as f32) as usize;
+    let width = x1.saturating_sub(x0) + 1;
+    let height = y1.saturating_sub(y0) + 1;
+    let dim = 16u32;
+    unsafe {
+        swe_add_water_kernel::launch_unchecked(
+            client,
+            CubeCount::Static(width.div_ceil(dim as usize) as u32, height.div_ceil(dim as usize) as u32, 1),
+            CubeDim::new_2d(dim, dim),
+            BufferArg::from_raw_parts(state.h.clone(), n),
+            BufferArg::from_raw_parts(state.hu.clone(), n),
+            BufferArg::from_raw_parts(state.hv.clone(), n),
+            nx,
+            ny,
+            x0,
+            y0,
+            width,
+            height,
+            dx,
+            f32::new(center_x),
+            f32::new(center_z),
+            f32::new(radius),
+            f32::new(depth_add),
+            f32::new(h_dry),
+        );
+    }
+}
+
 /// Absorbs SWE water into the soil-moisture field in place.
 ///
 /// Shallow water is depth-averaged and sits on the bed, so every wet cell is in

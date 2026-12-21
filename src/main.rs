@@ -104,9 +104,14 @@ fn main() {
         )
         .add_systems(
             Update,
-            player_inputs::water_stream_system.run_if(
-                not(egui_wants_any_keyboard_input).and_then(not(egui_wants_any_pointer_input)),
-            ),
+            (
+                player_inputs::water_stream_system,
+                player_inputs::swe_stream_system,
+            )
+                .run_if(
+                    not(egui_wants_any_keyboard_input)
+                        .and_then(not(egui_wants_any_pointer_input)),
+                ),
         )
         .add_systems(Update, player_inputs::vis_fields_system)
         .add_systems(Update, terrain::field_vis_refresh_system)

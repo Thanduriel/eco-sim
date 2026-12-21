@@ -76,6 +76,8 @@
                 max_cfl: 0.45,
                 max_substeps: 64,
                 preview: true,
+                spawn_rate: 0.5,
+                spawn_radius: 0.5,
             ),
             absorption: (
                 enabled: true,

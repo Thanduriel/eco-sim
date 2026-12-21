@@ -9,6 +9,7 @@ use crate::gpu;
 use crate::grass;
 use crate::organism;
 use crate::parameters;
+use crate::swe;
 use crate::terrain::*;
 use crate::water;
 
@@ -29,14 +30,15 @@ pub fn vis_fields_system(
     }
 }
 
-/// Which mouse tool is active (`1` / `2` / `3`). A resource (not a `Local`) because the
-/// one-shot system and the stream system both read it.
+/// Which mouse tool is active (`1` / `2` / `3` / `4`). A resource (not a `Local`)
+/// because the one-shot system and the stream systems all read it.
 #[derive(Resource, Default, PartialEq, Copy, Clone)]
 pub enum PickingMode {
     #[default]
     Seed, // spawn a new organism (right-click)
     Water, // increase surface moisture (right-click)
-    Stream, // pour water while the right mouse button is held
+    Stream, // pour SPH water while the right mouse button is held
+    SweStream, // pour shallow-water-grid water while the right mouse button is held
 }
 
 /// First terrain point under the cursor (nearest ray hit, any visibility).
@@ -142,6 +144,57 @@ pub fn water_stream_system(
     );
 }
 
+/// SWE stream brush (key 4 + hold right mouse): continuously adds water depth to
+/// the shallow-water grid cells inside the brush disc around the terrain raycast
+/// point. The GPU kernel runs on the live parity on the shared cubecl stream, so
+/// spawns are ordered before the next fixed SWE tick just like `append_particles`.
+pub fn swe_stream_system(
+    mut ray_cast: MeshRayCast,
+    terrain_query: Query<(), With<Terrain>>,
+    camera_query: Query<(&Camera, &GlobalTransform)>,
+    window_query: Query<&Window>,
+    mouse_button_input: Res<ButtonInput<MouseButton>>,
+    picking_mode: Res<PickingMode>,
+    params: Res<parameters::GeneralParameters>,
+    gpu_context: Option<Res<gpu::GpuContext>>,
+    swe_gpu: Option<ResMut<swe::SweGpu>>,
+    time: Res<Time>,
+) {
+    if *picking_mode != PickingMode::SweStream {
+        return;
+    }
+    if !mouse_button_input.pressed(MouseButton::Right) {
+        return;
+    }
+    if !params.water.is_active || !params.water.swe.enabled {
+        return;
+    }
+    let rate = params.water.swe.spawn_rate;
+    let radius = params.water.swe.spawn_radius;
+    if !(rate > 0.0) || !(radius > 0.0) {
+        return;
+    }
+    let (Some(gpu_context), Some(mut swe_gpu)) = (gpu_context, swe_gpu) else {
+        return;
+    };
+    let Some(point) =
+        terrain_point_under_cursor(&mut ray_cast, &terrain_query, &camera_query, &window_query)
+    else {
+        return;
+    };
+    let depth_add = rate * time.delta_secs();
+    if depth_add <= 0.0 {
+        return;
+    }
+    swe::add_water(
+        &gpu_context.client,
+        &mut swe_gpu,
+        point.xz(),
+        radius,
+        depth_add,
+    );
+}
+
 pub fn picking_system(
     mut commands: Commands,
     grass_assets: Res<grass::GrassAssets>,
@@ -161,10 +214,12 @@ pub fn picking_system(
         *picking_mode = PickingMode::Water;
     } else if key_input.just_released(KeyCode::Digit3) {
         *picking_mode = PickingMode::Stream;
+    } else if key_input.just_released(KeyCode::Digit4) {
+        *picking_mode = PickingMode::SweStream;
     }
 
-    // The stream is its own system (`water_stream_system`); only the one-shot tools live
-    // here.
+    // The streams are their own systems (`water_stream_system`, `swe_stream_system`);
+    // only the one-shot tools live here.
     if !mouse_button_input.just_released(MouseButton::Right) {
         return;
     }
@@ -194,7 +249,7 @@ pub fn picking_system(
             let mut surface = surface_query.single_mut().unwrap();
             surface.soil_moisture.add_kernel(point.xz(), 2.0, 1.0);
         }
-        PickingMode::Stream => {}
+        PickingMode::Stream | PickingMode::SweStream => {}
     };
 }
 

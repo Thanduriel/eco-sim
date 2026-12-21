@@ -43,6 +43,10 @@ pub struct SweRuntime {
     pub bed: cubecl::server::Handle,
     pub texels: cubecl::server::Handle,
     pub current_is_b: bool,
+    /// Conservative upper bound on the maximum wet depth in the grid, used to raise
+    /// the CFL substep estimate after manual brush injections (host has no per-tick
+    /// depth readback). Initialized from the startup pool's maximum depth.
+    pub max_depth_bound: f32,
 }
 
 #[derive(Resource, Default)]
@@ -253,7 +257,55 @@ pub fn setup_swe(
         bed: bed_handle,
         texels,
         current_is_b: false,
+        max_depth_bound: h_max.max(0.05),
     });
+}
+
+/// Manual stream brush for the SWE field (called from `player_inputs`): adds
+/// `depth_add` (m) uniformly to every cell centre within `radius` (m) of `point`
+/// on the live parity. Water enters at rest: momentum is untouched and newly
+/// wetted dry cells stay at zero discharge. Also raises the conservative CFL speed
+/// estimate so a deep manual pour triggers the substep scaling (no GPU readback).
+pub fn add_water(
+    client: &Client,
+    swe_gpu: &mut SweGpu,
+    point: Vec2,
+    radius: f32,
+    depth_add: f32,
+) {
+    let Some(grid) = swe_gpu.grid.as_mut() else {
+        return;
+    };
+    if !point.is_finite()
+        || !radius.is_finite()
+        || !depth_add.is_finite()
+        || radius <= 0.0
+        || depth_add <= 0.0
+    {
+        return;
+    }
+    let current = if grid.current_is_b {
+        &grid.b
+    } else {
+        &grid.a
+    };
+    physics::launch_swe_add_water(
+        client,
+        current,
+        grid.nx,
+        grid.ny,
+        grid.dx,
+        point.x,
+        point.y,
+        radius,
+        depth_add,
+        H_DRY,
+    );
+    grid.max_depth_bound += depth_add;
+    let speed = (3.0_f32 * (physics::GRAVITY * grid.max_depth_bound).sqrt()).max(1.0);
+    if speed > grid.speed_estimate {
+        grid.speed_estimate = speed;
+    }
 }
 
 /// `FixedUpdate` SWE step: explicit substepped finite-volume update, optional soil

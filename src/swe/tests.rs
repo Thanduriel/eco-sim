@@ -918,3 +918,180 @@ fn swe_absorption_deposits_into_soil_conserves_mass_and_stops_at_saturation() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// 11. Manual stream brush: depth injection inside the disc, clipping, and
+// momentum behavior.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn manual_spawn_adds_depth_only_inside_brush_and_clips_at_edges() {
+    run_on_all_backends(|client| {
+        let nx = 8usize;
+        let ny = 8usize;
+        let world = 8.0f32;
+        let dx = world / nx as f32;
+        let n = nx * ny;
+        let bed = flat_bed(n);
+        let mut h = vec![0.0f32; n];
+        let mut hu = vec![0.0f32; n];
+        let mut hv = vec![0.0f32; n];
+        // Existing wet cell inside the brush with non-zero flow: added water enters at
+        // rest, so its momentum must stay unchanged.
+        let wet = 3 + 3 * nx;
+        h[wet] = 0.5;
+        hu[wet] = 1.0;
+        hv[wet] = -0.5;
+        let rig = Rig::new(client, nx, ny, world, &h, &hu, &hv, &bed);
+        let cx = 4.0f32;
+        let cz = 4.0f32;
+        let radius = 1.5f32;
+        let add = 0.25f32;
+        launch_swe_add_water(&rig.client, &rig.a, nx, ny, dx, cx, cz, radius, add, H_DRY);
+        bevy::tasks::block_on(rig.client.sync()).unwrap();
+        let h1 = download(&rig.client, &rig.a.h);
+        let hu1 = download(&rig.client, &rig.a.hu);
+        let hv1 = download(&rig.client, &rig.a.hv);
+        let mut inside_count = 0usize;
+        for y in 0..ny {
+            for x in 0..nx {
+                let wx = (x as f32 + 0.5) * dx;
+                let wz = (y as f32 + 0.5) * dx;
+                let inside = (wx - cx).powi(2) + (wz - cz).powi(2) <= radius * radius;
+                let k = x + y * nx;
+                let expected_h = h[k] + if inside { add } else { 0.0 };
+                assert!(
+                    (h1[k] - expected_h).abs() < 1e-6,
+                    "cell {k}: h={} expected {expected_h}",
+                    h1[k]
+                );
+                assert!(
+                    (hu1[k] - hu[k]).abs() < 1e-6 && (hv1[k] - hv[k]).abs() < 1e-6,
+                    "cell {k}: momentum changed by at-rest injection"
+                );
+                if inside {
+                    inside_count += 1;
+                }
+            }
+        }
+        assert!(inside_count > 0, "brush added no water");
+        let added_volume: f64 =
+            h1.iter().zip(h.iter()).map(|(&a, &b)| (a - b) as f64).sum::<f64>()
+                * (dx as f64)
+                * (dx as f64);
+        let expected_volume = inside_count as f64 * add as f64 * (dx as f64) * (dx as f64);
+        assert!(
+            (added_volume - expected_volume).abs() <= 1e-5 * expected_volume.max(1.0),
+            "brush volume {added_volume} != {expected_volume}"
+        );
+
+        // Brush straddling the corner must clip its launch window at the domain edge.
+        let rig2 = Rig::new(
+            &rig.client,
+            nx,
+            ny,
+            world,
+            &vec![0.0f32; n],
+            &vec![0.0f32; n],
+            &vec![0.0f32; n],
+            &bed,
+        );
+        launch_swe_add_water(
+            &rig2.client,
+            &rig2.a,
+            nx,
+            ny,
+            dx,
+            0.0,
+            0.0,
+            2.0,
+            add,
+            H_DRY,
+        );
+        bevy::tasks::block_on(rig2.client.sync()).unwrap();
+        let h2 = download(&rig2.client, &rig2.a.h);
+        assert!(h2.iter().all(|v| v.is_finite()));
+        assert!(
+            (h2[0] - add).abs() < 1e-6,
+            "corner cell was not wetted: {}",
+            h2[0]
+        );
+        // A brush fully outside the grid is a no-op.
+        let rig3 = Rig::new(
+            &rig.client,
+            nx,
+            ny,
+            world,
+            &vec![0.0f32; n],
+            &vec![0.0f32; n],
+            &vec![0.0f32; n],
+            &bed,
+        );
+        launch_swe_add_water(
+            &rig3.client,
+            &rig3.a,
+            nx,
+            ny,
+            dx,
+            -20.0,
+            -20.0,
+            1.0,
+            add,
+            H_DRY,
+        );
+        bevy::tasks::block_on(rig3.client.sync()).unwrap();
+        let h3 = download(&rig3.client, &rig3.a.h);
+        assert!(h3.iter().all(|&v| v == 0.0), "outside brush changed the grid");
+    });
+}
+
+#[test]
+fn add_water_targets_live_parity_and_raises_cfl_bound() {
+    use super::{add_water, SweGpu, SweRuntime};
+
+    let client = cubecl::Device::cpu().unwrap().client();
+    let nx = 4usize;
+    let ny = 4usize;
+    let n = nx * ny;
+    let world = 4.0f32;
+    let zeros = vec![0.0f32; n];
+    let grid = SweRuntime {
+        nx,
+        ny,
+        dx: world / nx as f32,
+        speed_estimate: 1.0,
+        a: SweState {
+            h: upload(&client, &zeros),
+            hu: upload(&client, &zeros),
+            hv: upload(&client, &zeros),
+        },
+        b: SweState {
+            h: upload(&client, &zeros),
+            hu: upload(&client, &zeros),
+            hv: upload(&client, &zeros),
+        },
+        bed: upload(&client, &zeros),
+        texels: upload(&client, &[0.0f32]),
+        current_is_b: true,
+        max_depth_bound: 0.05,
+    };
+    let mut gpu = SweGpu { grid: Some(grid) };
+    add_water(&client, &mut gpu, glam::Vec2::new(2.0, 2.0), 1.0, 0.25);
+    bevy::tasks::block_on(client.sync()).unwrap();
+    let grid = gpu.grid.as_ref().unwrap();
+    let ha = download(&client, &grid.a.h);
+    let hb = download(&client, &grid.b.h);
+    assert!(ha.iter().all(|&v| v == 0.0), "spawn wrote the stale parity");
+    let added: f32 = hb.iter().sum();
+    assert!(added > 0.0, "spawn did not add water to the live parity");
+    assert!(
+        (grid.max_depth_bound - 0.30).abs() < 1e-6,
+        "depth bound not updated: {}",
+        grid.max_depth_bound
+    );
+    assert!(
+        grid.speed_estimate > 5.0,
+        "CFL speed estimate not raised: {}",
+        grid.speed_estimate
+    );
+}
