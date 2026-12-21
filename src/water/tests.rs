@@ -6,7 +6,6 @@
     use std::sync::atomic::AtomicBool;
     use cubecl::prelude::*;
     use cubecl::server::Handle;
-    use cubecl::wgpu::wgpu as wgpu;
 
     const RHO0: f32 = 1000.0;
     const GRAVITY: f32 = 9.81;
@@ -15,118 +14,7 @@
     const ALPHA: f32 = 0.2;
     const TERRAIN_FRICTION: f32 = 3.0;
 
-    /// Creates a cubecl client on a private wgpu device (headless, compute only) for
-    /// tests, or `None` when no adapter is present (e.g. headless box).
-    ///
-    /// The physics tests run on BOTH runtimes: the CPU runtime never had atomics and
-    /// masked the cubecl-wgpu grid scatter bug that broke production (see AGENTS.md) —
-    /// GPU test coverage is the default on this machine and catches backend-specific
-    /// divergences (fast-math, atomics, memory model).
-    fn test_gpu_client() -> Option<Client> {
-        // No `InstanceFlags::DEBUG`: it enables VK_EXT_debug_utils, and wgpu then labels
-        // every command buffer via `vkSetDebugUtilsObjectNameEXT` — an instance-level
-        // call the Vulkan loader routes through its GLOBAL device lookup
-        // (`loader_get_icd_and_device`), which races with the other tests creating and
-        // destroying their own instances in parallel: intermittent SIGSEGV inside
-        // libvulkan (observed ~1 in 3 parallel runs, never with --test-threads=1).
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        // NO GL/GLES backends: wgpu's default `Backends::all()` probes the OpenGL
-        // backend via EGL on Linux, which pulls the Mesa EGL/GBM stack AND the NVIDIA
-        // GL/GLX stack (glvnd EGL -> libnvidia-egl -> libGLX_nvidia ->
-        // libnvidia-glcore + libnvidia-glvkspirv) into the test process. NVIDIA's
-        // teardown of that stack from the atexit path is an intermittent SIGSEGV at
-        // process exit — after the tests already printed `test result: ok` — verified
-        // from systemd coredumps: the identical libGLX_nvidia+0xe3009 ->
-        // libnvidia-glcore backtrace recurs since Nov 15 (long predating the recent
-        // water changes), ~1 in 4-5 parallel full runs here, never with
-        // --test-threads=1. The headless GPU tests only need the GPU backend
-        // (PRIMARY keeps Vulkan/Metal/DX12 for portability): never touch GL.
-        desc.backends = wgpu::Backends::PRIMARY;
-        desc.flags.remove(wgpu::InstanceFlags::DEBUG);
-        let instance = wgpu::Instance::new(desc);
-        let adapter = bevy::tasks::block_on(instance.request_adapter(
-            &wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                force_fallback_adapter: false,
-                compatible_surface: None,
-                apply_limit_buckets: false,
-            },
-        ))
-        .ok()?;
-        // The app's Bevy `Functionality` device requests every adapter feature, and
-        // cubecl's compiler emits `atomic<f32>` whenever the ADAPTER supports
-        // SHADER_FLOAT32_ATOMIC. A test device created with no features would reject
-        // such a shader, so mirror the adapter feature here when it is available.
-        let mut required_features = wgpu::Features::empty();
-        if adapter
-            .features()
-            .contains(wgpu::Features::SHADER_FLOAT32_ATOMIC)
-        {
-            required_features |= wgpu::Features::SHADER_FLOAT32_ATOMIC;
-        }
-        let (device, queue) = bevy::tasks::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("eco-sim water tests"),
-                required_features,
-                // `wgpu::Limits::default()` is the WEBGPU default of 8 storage buffers
-                // per shader stage — NOT a hardware limit (this machine's driver reports
-                // 524,288 for the app device, which Bevy requests via the adapter's
-                // limits under the default `Functionality` priority). The standalone
-                // headless device was historically created with the default, which made
-                // every kernel have to fit ∈ 7 slice args ("wgpu's max is 8" note in
-                // AGENTS.md was about THIS device, not the app). Raise it here so the
-                // harness matches the app's real capability and 9+ binding kernels are
-                // testable (see `nine_storage_slices_launch`).
-                required_limits: wgpu::Limits {
-                    max_storage_buffers_per_shader_stage: 16,
-                    ..wgpu::Limits::default()
-                },
-                experimental_features: wgpu::ExperimentalFeatures::disabled(),
-                memory_hints: wgpu::MemoryHints::default(),
-                trace: wgpu::Trace::Off,
-            },
-        ))
-        .ok()?;
-        let setup = cubecl::wgpu::WgpuSetup {
-            instance,
-            adapter,
-            device: device.clone(),
-            queue,
-            backend: device.adapter_info().backend,
-        };
-        let dev =
-            cubecl::wgpu::try_init_device(setup, cubecl::wgpu::RuntimeOptions::default())
-                .ok()?;
-        let mut client = cubecl::Device::from(dev).client();
-        // One stream regardless of the calling thread, like the app (`gpu::setup_gpu_context`).
-        crate::gpu::pin_to_one_stream(&mut client);
-        Some(client)
-    }
-
-    /// Whether the headless test adapter exposes the f32 atomic extension used by
-    /// soil absorption. The app enables every adapter feature through Bevy's default
-    /// `Functionality` priority, so this mirrors production on this machine.
-    fn test_gpu_has_f32_atomics() -> bool {
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = wgpu::Backends::PRIMARY;
-        desc.flags.remove(wgpu::InstanceFlags::DEBUG);
-        let instance = wgpu::Instance::new(desc);
-        let Some(adapter) = bevy::tasks::block_on(instance.request_adapter(
-            &wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                force_fallback_adapter: false,
-                compatible_surface: None,
-                apply_limit_buckets: false,
-            },
-        ))
-        .ok()
-        else {
-            return false;
-        };
-        adapter
-            .features()
-            .contains(wgpu::Features::SHADER_FLOAT32_ATOMIC)
-    }
+    use crate::test_util::*;
 
     /// Storage-binding regression probe (see `test_gpu_client`'s limits comment): nine
     /// slice args (+ cubecl's internal binding = 10 storage bindings) MUST launch and
@@ -154,6 +42,7 @@
     /// GPU-only: the harness device must accept 9 storage slices (10 bindings) now.
     #[test]
     fn nine_storage_slices_launch() {
+        let _gpu_guard = crate::test_util::lock_gpu();
         let Some(client) = test_gpu_client() else {
             eprintln!("no GPU adapter; nine-slice probe skipped");
             return;
@@ -189,19 +78,6 @@
         let got = f32::from_bytes(&client.read_one_unchecked(out)).to_vec();
         let expect = vec![(1..=8).map(|k| k as f32).sum::<f32>(); n];
         assert_eq!(got, expect, "nine-slice kernel must return the sum of all eight inputs");
-    }
-
-    /// Runs `f` on the CPU runtime and, when a GPU is available, on the GPU runtime.
-    /// GPU-first: if backend-specific divergence exists, the GPU is the reference
-    /// (it is what production runs on).
-    fn run_on_all_backends(f: impl Fn(&Client) + Send + Sync) {
-        f(&cubecl::Device::cpu().unwrap().client());
-        match test_gpu_client() {
-            Some(gpu) => f(&gpu),
-            None => bevy::log::info!(
-                "no GPU adapter found for tests; CPU-runtime coverage only"
-            ),
-        }
     }
 
     /// Minimal in-test equivalent of `WaterParticles` (runs `NeighborSearch::Dense`, so
@@ -1148,6 +1024,7 @@
     /// atomics; the `NeighborSearch::Dense` tests cover that path).
     #[test]
     fn grid_cell_lists_are_consistent_on_gpu() {
+        let _gpu_guard = crate::test_util::lock_gpu();
         let Some(client) = test_gpu_client() else {
             eprintln!("no GPU adapter; grid test requires integer atomics - skipped");
             return;
@@ -1281,6 +1158,7 @@
     /// the live particles.
     #[test]
     fn stream_spawn_is_grid_consistent_on_gpu() {
+        let _gpu_guard = crate::test_util::lock_gpu();
         let Some(client) = test_gpu_client() else {
             eprintln!("no GPU adapter; grid test requires integer atomics - skipped");
             return;
@@ -1442,6 +1320,7 @@
     /// path).
     #[test]
     fn grid_physics_stays_finite_at_scale() {
+        let _gpu_guard = crate::test_util::lock_gpu();
         let Some(client) = test_gpu_client() else {
             eprintln!("no GPU adapter");
             return;
@@ -1600,6 +1479,7 @@
     /// slowest battery member.
     #[test]
     fn drop_slam_resolution_stability() {
+        let _gpu_guard = crate::test_util::lock_gpu();
         let Some(client) = test_gpu_client() else {
             eprintln!("no GPU adapter; drop-slam skipped");
             return;
@@ -1633,7 +1513,7 @@
             let cells_x = (crate::domain::SIZE_F32.x / cell_size).ceil() as usize;
             let cells_z = (crate::domain::SIZE_F32.y / cell_size).ceil() as usize;
             // Production Y-cap: the grid only covers the water column.
-            let cells_y = ((wp.simulation.max_particle_height + cell_size) / cell_size).ceil() as usize;
+            let cells_y = ((crate::domain::WorldConfig::default().max_particle_height + cell_size) / cell_size).ceil() as usize;
             let n_cells = cells_x * cells_y * cells_z;
             let (nx, ny, nz) = (
                 (blob[0] / spacing) as usize,
@@ -1895,6 +1775,7 @@
     #[test]
     #[ignore]
     fn film_pooling_diagnostic() {
+        let _gpu_guard = crate::test_util::lock_gpu();
         let Some(client) = test_gpu_client() else {
             eprintln!("no GPU adapter; film diagnostic skipped");
             return;
@@ -1913,7 +1794,7 @@
         let dt = 1.0 / 480.0;
         let cell = 2.0 * spacing * wp.sph.smoothing_ratio;
         let cells_x = (crate::domain::SIZE_F32.x / cell).ceil() as usize;
-        let cells_y = ((wp.simulation.max_particle_height + cell) / cell).ceil() as usize;
+        let cells_y = ((crate::domain::WorldConfig::default().max_particle_height + cell) / cell).ceil() as usize;
         let cells_z = (crate::domain::SIZE_F32.y / cell).ceil() as usize;
         let n_cells = cells_x * cells_y * cells_z;
         let alloc = |n: usize| client.empty(n * core::mem::size_of::<f32>());
@@ -2153,6 +2034,7 @@
     /// off-by-one (missing the last cell's contribution).
     #[test]
     fn hierarchical_scan_matches_host_prefix() {
+        let _gpu_guard = crate::test_util::lock_gpu();
         let Some(client) = test_gpu_client() else {
             eprintln!("no GPU adapter");
             return;
@@ -2248,6 +2130,7 @@
     /// atomics, so this is GPU-only (skip without an adapter).
     #[test]
     fn grid_matches_dense_on_identical_state() {
+        let _gpu_guard = crate::test_util::lock_gpu();
         let Some(client) = test_gpu_client() else {
             eprintln!("no GPU adapter; grid-vs-dense equivalence skipped");
             return;
@@ -2426,6 +2309,7 @@
     #[test]
     #[ignore]
     fn profile_pipeline_scaling() {
+        let _gpu_guard = crate::test_util::lock_gpu();
         let Some(client) = test_gpu_client() else {
             eprintln!("no GPU adapter; kernel timings need the wgpu backend");
             return;
@@ -2446,7 +2330,7 @@
         let sunken = if std::env::var("PROFILE_SUNKEN").is_ok_and(|v| v == "1") { 5.0f32 } else { 0.0 };
         let grid_y0 = -2.5 - sunken - cell_size;
         let cells_x = (crate::domain::SIZE_F32.x / cell_size).ceil() as usize;
-        let cells_y = ((wp.simulation.max_particle_height - grid_y0 + cell_size) / cell_size).ceil() as usize;
+        let cells_y = ((crate::domain::WorldConfig::default().max_particle_height - grid_y0 + cell_size) / cell_size).ceil() as usize;
         let cells_z = (crate::domain::SIZE_F32.y / cell_size).ceil() as usize;
         let cells = cells_x * cells_y * cells_z;
         let cell_inv = 1.0 / cell_size;
@@ -2958,6 +2842,7 @@
     /// over 4 substeps on a jittered blob. GPU-only (the grid needs atomics).
     #[test]
     fn reuse_tick_matches_reference() {
+        let _gpu_guard = crate::test_util::lock_gpu();
         let Some(client) = test_gpu_client() else {
             eprintln!("no GPU adapter; reuse equivalence skipped");
             return;
@@ -3199,6 +3084,7 @@
     /// particle may jump more than a few decimeters in one tick.
     #[test]
     fn cross_thread_append_lands_before_next_tick() {
+        let _gpu_guard = crate::test_util::lock_gpu();
         let Some(client) = test_gpu_client() else {
             eprintln!("no GPU adapter; skipped");
             return;
@@ -3577,6 +3463,7 @@
     /// absorbs nothing.
     #[test]
     fn soil_absorption_deposits_compacts_and_stops_at_saturation() {
+        let _gpu_guard = crate::test_util::lock_gpu();
         let Some(client) = test_gpu_client() else {
             eprintln!("no GPU adapter; soil absorption test skipped");
             return;

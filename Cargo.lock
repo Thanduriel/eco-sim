@@ -3706,6 +3706,8 @@ dependencies = [
  "noise",
  "num-traits",
  "rand 0.10.3",
+ "ron",
+ "serde",
 ]
 
 [[package]]

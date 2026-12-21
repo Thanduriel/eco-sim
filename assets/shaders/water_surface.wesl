@@ -10,6 +10,7 @@ import bevy_pbr::render::mesh_view_types as mesh_view_types;
 struct WaterSurfaceUniform {
     center: vec2<f32>,
     world_size: f32,
+    surface_size: f32,
     depth_scale: f32,
     edge_band: f32,
     base_alpha: f32,
@@ -44,7 +45,6 @@ var<uniform> lights: mesh_view_types::Lights;
 @group(0) @binding(11)
 var<uniform> globals: Globals;
 
-const SURFACE_SIZE: f32 = 256.0;
 const NO_WATER_COVERAGE: f32 = 0.0;
 
 // The surface texture is `Rgba32Float`: not linearly filterable without the
@@ -65,7 +65,7 @@ struct SurfaceSample {
     depth: f32,
     coverage: f32,
     // Gradient in texel units (height change per texel step); multiply by
-    // SURFACE_SIZE / world_size for the per-meter slope.
+    // surface_size / world_size for the per-meter slope.
     grad_texel: vec2<f32>,
 }
 
@@ -92,7 +92,12 @@ fn catmull_deriv(f: f32) -> vec4<f32> {
 }
 
 fn surface_value(uv: vec2<f32>) -> SurfaceSample {
-    let t = uv * SURFACE_SIZE;
+    // Texture texel (i, j) is the cell CENTER at world ((i+0.5)/N, (j+0.5)/N):
+    // shift by half a texel so t = i samples texel i exactly, and clamp at the borders
+    // (without the shift the whole plane is displaced by half a cell, so dry cells next
+    // to wet ones bleed water up the terrain and clip/flicker at shorelines).
+    let n = surface_uniform.surface_size;
+    let t = clamp(uv * n - vec2<f32>(0.5, 0.5), vec2<f32>(0.0, 0.0), vec2<f32>(n - 1.0, n - 1.0));
     let base = vec2<i32>(floor(t));
     let f = t - vec2<f32>(base);
     let wx = catmull_weights(f.x);
@@ -100,41 +105,70 @@ fn surface_value(uv: vec2<f32>) -> SurfaceSample {
     let dx = catmull_deriv(f.x);
     let dy = catmull_deriv(f.y);
 
-    var height = 0.0;
-    var depth = 0.0;
-    var coverage = 0.0;
-    var gx = 0.0;
-    var gy = 0.0;
+    // Only texels with positive coverage contribute to the height/depth/normal (the
+    // dry-cell height is below the terrain and must not pull the geometry into a wedge
+    // climbing the hills). Coverage is the normalized sum of the Catmull weights, so
+    // this is still the smooth bicubic surface inside the water and fades smoothly at
+    // the shoreline; outside all coverage it collapses the vertex well under the
+    // terrain (terrain clips/discards those cells).
+    var h_sum = 0.0;
+    var d_sum = 0.0;
+    var c_sum = 0.0;
+    var nx_raw = 0.0;
+    var ny_raw = 0.0;
+    var cx_sum = 0.0;
+    var cy_sum = 0.0;
     var hmin = 1.0e30;
     var hmax = -1.0e30;
     for (var ox = -1; ox <= 2; ox = ox + 1) {
         var cx_i = base.x + ox;
         if cx_i < 0 { cx_i = 0; }
-        if cx_i > 255 { cx_i = 255; }
+        if cx_i > i32(n) - 1 { cx_i = i32(n) - 1; }
         let cx = u32(cx_i);
         for (var oy = -1; oy <= 2; oy = oy + 1) {
             var cy_i = base.y + oy;
             if cy_i < 0 { cy_i = 0; }
-            if cy_i > 255 { cy_i = 255; }
+            if cy_i > i32(n) - 1 { cy_i = i32(n) - 1; }
             let cy = u32(cy_i);
             let v = textureLoad(surface_texture, vec2<u32>(cx, cy), 0).xyz;
+            let cov = max(v.z, 0.0);
             let wxi = wx[u32(ox + 1)];
             let wyi = wy[u32(oy + 1)];
             let wgt = wxi * wyi;
-            height += v.x * wgt;
-            depth += v.y * wgt;
-            coverage += v.z * wgt;
-            gx += v.x * dx[u32(ox + 1)] * wyi;
-            gy += v.x * dy[u32(oy + 1)] * wxi;
-            hmin = min(hmin, v.x);
-            hmax = max(hmax, v.x);
+            h_sum += v.x * cov * wgt;
+            d_sum += v.y * cov * wgt;
+            c_sum += cov * wgt;
+            let gxi = dx[u32(ox + 1)] * wyi;
+            let gyi = dy[u32(oy + 1)] * wxi;
+            nx_raw += v.x * cov * gxi;
+            ny_raw += v.x * cov * gyi;
+            cx_sum += cov * gxi;
+            cy_sum += cov * gyi;
+            if (cov > 0.5) {
+                hmin = min(hmin, v.x);
+                hmax = max(hmax, v.x);
+            }
         }
     }
-    // Clamp the cubic's overshoot and the color drivers into their legal ranges.
-    height = clamp(height, hmin, hmax);
-    depth = max(depth, 0.0);
-    coverage = clamp(coverage, 0.0, 1.0);
-    return SurfaceSample(height, depth, coverage, vec2<f32>(gx, gy));
+    var height = -100.0;
+    var depth = 0.0;
+    var grad = vec2<f32>(0.0, 0.0);
+    var coverage = 0.0;
+    if (c_sum > 1.0e-5) {
+        coverage = clamp(c_sum, 0.0, 1.0);
+        height = h_sum / c_sum;
+        if (hmin <= hmax) {
+            height = clamp(height, hmin, hmax);
+        }
+        depth = max(d_sum / c_sum, 0.0);
+        // Quotient rule for (sum h*cov*w) / (sum cov*w).
+        let inv_c2 = 1.0 / (c_sum * c_sum);
+        grad = vec2<f32>(
+            (nx_raw * c_sum - h_sum * cx_sum) * inv_c2,
+            (ny_raw * c_sum - h_sum * cy_sum) * inv_c2,
+        );
+    }
+    return SurfaceSample(height, depth, coverage, grad);
 }
 
 @vertex
@@ -178,7 +212,7 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
     // geometry stays on the sim's surface field, so there is no feedback into the
     // physics and no shoreline motion. Depth-gated so thin films and the shore stay
     // glass-flat (the most stable, calm look).
-    let slope = s.grad_texel * (SURFACE_SIZE / surface_uniform.world_size);
+    let slope = s.grad_texel * (surface_uniform.surface_size / surface_uniform.world_size);
     let wave_k = 6.2831853 / max(surface_uniform.wave_size, 0.05);
     let wave_amp = surface_uniform.wave_amplitude * smoothstep(0.10, 0.50, depth);
     let wp = in.world_position.xz;

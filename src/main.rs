@@ -19,6 +19,7 @@ use crate::terrain::*;
 
 mod camera_controller;
 mod color_map;
+mod config;
 mod diffusion;
 mod domain;
 mod grass;
@@ -27,7 +28,10 @@ mod hud;
 mod organism;
 mod parameters;
 mod player_inputs;
+mod swe;
 mod terrain;
+#[cfg(test)]
+mod test_util;
 mod water;
 
 
@@ -45,10 +49,14 @@ pub fn cap_fixed_catchup(mut time: ResMut<Time<bevy::time::Virtual>>) {
 }
 
 fn main() {
+    let config::AppConfig { startup, runtime } =
+        config::AppConfig::load_or_default(config::CONFIG_PATH);
     App::new()
         .insert_resource(GlobalAmbientLight::NONE)
         .add_plugins(DefaultPlugins)
+        .insert_resource(startup)
         .add_plugins(water::WaterPlugin)
+        .add_plugins(swe::SwePlugin)
         .add_plugins(EguiPlugin::default())
         .add_plugins(CameraControllerPlugin)
         .add_plugins(EntropyPlugin::<WyRand>::default())
@@ -81,7 +89,7 @@ fn main() {
         .insert_resource(terrain::FieldVisState::default())
         .insert_resource(gpu::FieldVisGpuData::default())
         .insert_resource(diffusion::SoilGpu::default())
-        .insert_resource(parameters::GeneralParameters::default())
+        .insert_resource(runtime)
         .insert_resource(terrain::TerrainAssets::default())
         .insert_resource(player_inputs::PickingMode::default())
         .add_systems(EguiPrimaryContextPass, parameters::parameter_ui_system)
@@ -117,6 +125,7 @@ fn main() {
                 organism::update_organisms_system,
                 organism::propagate_organisms_system,
                 diffusion::prepare_soil,
+                swe::run_swe,
                 water::physics::run_water,
                 diffusion::finalize_soil,
                 water::physics::publish_water,
@@ -130,6 +139,7 @@ fn main() {
 /// set scene
 fn setup(
     mut commands: Commands,
+    world: Res<domain::WorldConfig>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut ext_materials: ResMut<Assets<grass::GrassMaterial>>,
     mut grass_assets: ResMut<grass::GrassAssets>,
@@ -144,7 +154,7 @@ fn setup(
             shadow_maps_enabled: true,
             ..default()
         },
-        Transform::from_xyz(domain::CENTER.x, 2.0, domain::CENTER.y),
+        Transform::from_xyz(world.center().x, 2.0, world.center().y),
     ));
 
     // sun
@@ -171,7 +181,7 @@ fn setup(
     // camera
     commands.spawn((
         Camera3d::default(),
-        Transform::from_xyz(domain::CENTER.x, 4.5, domain::CENTER.y)
+        Transform::from_xyz(world.center().x, 4.5, world.center().y)
             .looking_at(Vec3::ZERO, Vec3::Y),
         CameraController::default(),
         Msaa::Off,
@@ -230,3 +240,5 @@ fn day_night_cycle(
         });
     }
 }
+
+

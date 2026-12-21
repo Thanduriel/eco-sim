@@ -132,16 +132,29 @@ const BOUNDARY_WIDTH: f32 = 0.1;
 const BOUNDARY_POS: f32 = -0.2;
 
 impl Terrain {
+    #[allow(dead_code)]
     pub fn new(subdivisions: i32) -> Self {
-        let mut height_map = domain::Field::new(subdivisions, 0.0);
+        let size = 1usize << (domain::SIZE_POW.x as i32 + subdivisions) as usize;
+        Self::new_world(size, size, domain::SIZE_F32)
+    }
+
+    /// Generates the terrain at an explicit resolution (cells per side) over an explicit
+    /// world extent. Noise bounds are expressed in world units (`extent / 32`), so a
+    /// larger map keeps the same feature frequency across the domain.
+    pub fn new_world(cells_x: usize, cells_y: usize, world_size: Vec2) -> Self {
+        let mut height_map = domain::Field::from_cells(
+            glam::usizevec2(cells_x, cells_y),
+            world_size,
+            0.0,
+        );
 
         //let fbm = noise::Fbm::<noise::Fbm<noise::Perlin>>::default();
         let noise_fn = noise::HybridMulti::<noise::Perlin>::default();
 
         let noise_map: NoiseMap = noise::utils::PlaneMapBuilder::new(noise_fn)
             .set_size(height_map.size.x, height_map.size.y)
-            .set_x_bounds(0.0, domain::SIZE.x as f64 / 32.0) // bounds just determine the frequency
-            .set_y_bounds(0.0, domain::SIZE.y as f64 / 32.0)
+            .set_x_bounds(0.0, world_size.x as f64 / 32.0) // bounds just determine the frequency
+            .set_y_bounds(0.0, world_size.y as f64 / 32.0)
             .build();
 
         for y in 0..height_map.size.y {
@@ -224,11 +237,12 @@ pub fn set_terrain_color(mesh: &mut Mesh, field: &domain::Field<f32>, range: Opt
 
 pub fn generate_terrain_mesh(height_map: &domain::Field<f32>) -> Mesh {
     let num_vertices: usize = (height_map.size.x + 2) * (height_map.size.y + 2);
+    let center = height_map.world_size * 0.5;
     //let mut uvs: Vec<[f32;2]> = Vec::with_capacity(num_vertices);
     let mut vertex_colors: Vec<[f32; 4]> = Vec::with_capacity(num_vertices);
     let mut mesh: Mesh = Plane3d::default()
         .mesh()
-        .size(domain::SIZE_F32.x, domain::SIZE_F32.y)
+        .size(height_map.world_size.x, height_map.world_size.y)
         .subdivisions((height_map.size.x - 1) as u32)
         .into();
     // get positions
@@ -239,7 +253,7 @@ pub fn generate_terrain_mesh(height_map: &domain::Field<f32>) -> Mesh {
 
     // modify y with height sampling
     for pos in pos_attr_vec.iter_mut() {
-        let pos_domain = Vec2::new(pos[0] + domain::CENTER.x, pos[2] + domain::CENTER.y);
+        let pos_domain = Vec2::new(pos[0] + center.x, pos[2] + center.y);
         let h = height_map.get_bilinear(pos_domain);
         pos[1] = h;
 
@@ -334,6 +348,7 @@ pub fn setup_terrain(
     mut images: ResMut<Assets<Image>>,
     mut terrain_assets: ResMut<TerrainAssets>,
     asset_server: Res<AssetServer>,
+    world: Res<domain::WorldConfig>,
 ) {
     let repeated = |settings: &mut ImageLoaderSettings| {
         settings.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
@@ -381,12 +396,13 @@ pub fn setup_terrain(
         perceptual_roughness: 0.7294,
         reflectance: 0.1, // in the blender material specular ior is set to 0.5 but his may be a different property
         // texture is designed for 2m x 2m but the checkerboard is very visible so we do 4x4 instead
-        uv_transform: bevy::math::Affine2::from_scale(domain::SIZE_F32 * 0.25),
+        uv_transform: bevy::math::Affine2::from_scale(world.world_size() * 0.25),
         cull_mode: Some(Face::Back),
         ..default()
     };
 
-    let terrain = Terrain::new(3);
+    let terrain_cells = world.cells_for(world.terrain_cell_size);
+    let terrain = Terrain::new_world(terrain_cells, terrain_cells, world.world_size());
 
     // (debug) visualize fields.
     // The active field is stored as `R32Float` texels (`[value]`, value in the red
@@ -435,7 +451,7 @@ pub fn setup_terrain(
                 min: 0.0,
                 max: 1.0,
                 field_size: terrain.height_map.size.x as f32,
-                domain_size: domain::SIZE.x as f32,
+                domain_size: world.size_f32(),
                 half_texel: 0.5 / terrain.height_map.size.x as f32,
                 ..default()
             },
@@ -445,14 +461,24 @@ pub fn setup_terrain(
     };
     terrain_assets.terrain_material = materials.add(terrain_material);
 
+    let veg_cells = world.cells_for(world.veg_cell_size);
+    let soil_cells = world.cells_for(world.soil_cell_size);
     commands.spawn((
         Mesh3d(meshes.add(generate_terrain_mesh(&terrain.height_map))),
         MeshMaterial3d(terrain_assets.terrain_material.clone()),
-        Transform::from_xyz(domain::CENTER.x, 0.0, domain::CENTER.y),
+        Transform::from_xyz(world.center().x, 0.0, world.center().y),
         terrain,
         Surface {
-            veg_density: domain::Field::new(3, 0.0),
-            soil_moisture: domain::Field::new(2, 0.5),
+            veg_density: domain::Field::from_cells(
+                glam::usizevec2(veg_cells, veg_cells),
+                world.world_size(),
+                0.0,
+            ),
+            soil_moisture: domain::Field::from_cells(
+                glam::usizevec2(soil_cells, soil_cells),
+                world.world_size(),
+                0.5,
+            ),
         },
     ));
 }
@@ -593,7 +619,7 @@ fn configure_field_vis(
         u.min = 0.0;
         u.max = 1.0;
         u.field_size = n;
-        u.domain_size = domain::SIZE.x as f32;
+        u.domain_size = surface.veg_density.world_size.x;
         u.half_texel = match kind {
             FieldKind::Vertex => 0.5 / n,
             FieldKind::Cell => 0.0,

@@ -158,6 +158,11 @@ pub struct FieldVisGpuData {
     pub surface: VisBuffer,
     /// Target texture for the water surface (Rgba32Float, e.g. 256x256).
     pub surface_image: Handle<bevy::image::Image>,
+    /// SWE preview surface stream (same texel layout as `surface`, resolution = the SWE
+    /// grid; copied into `swe_surface_image` when published).
+    pub swe_surface: VisBuffer,
+    /// Target texture for the SWE surface (Rgba32Float, SWE grid resolution).
+    pub swe_surface_image: Handle<bevy::image::Image>,
     /// Phase 4: SPH particle render source — the *current* position buffer (4 f32 per
     /// particle), copied GPU-side every frame into the `ShaderBuffer` asset bound by
     /// `water::render::ParticleMaterial` (no CPU round-trips).
@@ -185,9 +190,54 @@ impl Default for FieldVisGpuData {
             active: false,
             surface: VisBuffer::default(),
             surface_image: Handle::default(),
+            swe_surface: VisBuffer::default(),
+            swe_surface_image: Handle::default(),
             particles: ParticleVisSource::default(),
         }
     }
+}
+
+/// Copies a `[f32; 4]` per-cell surface stream into an `Rgba32Float` texture (GPU-only).
+fn copy_rgba_surface(
+    render_device: &RenderDevice,
+    render_queue: &RenderQueue,
+    src: &VisBuffer,
+    image: &GpuImage,
+    label: &str,
+) {
+    if image.texture_descriptor.format != TextureFormat::Rgba32Float
+        || src.width == 0
+        || src.height == 0
+    {
+        return;
+    }
+    let Some(buffer) = &src.buffer else { return };
+    let bytes_per_row = (src.width * core::mem::size_of::<f32>() as u32 * 4).max(256);
+    let mut encoder = render_device.create_command_encoder(&CommandEncoderDescriptor {
+        label: Some(label),
+    });
+    encoder.copy_buffer_to_texture(
+        TexelCopyBufferInfo {
+            buffer,
+            layout: TexelCopyBufferLayout {
+                offset: src.offset,
+                bytes_per_row: Some(bytes_per_row),
+                rows_per_image: None,
+            },
+        },
+        TexelCopyTextureInfo {
+            texture: &image.texture,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+            aspect: TextureAspect::All,
+        },
+        Extent3d {
+            width: src.width,
+            height: src.height,
+            depth_or_array_layers: 1,
+        },
+    );
+    render_queue.submit(Some(encoder.finish()));
 }
 
 /// Copies the latest simulation texels into the visualization texture. Runs in the
@@ -204,45 +254,26 @@ fn copy_field_vis_to_texture(
     // early-outs below. The `active` flag tracks the F1/F3/F5 field overlay; gating the
     // surface copy on it froze the water texture when the overlay was off (the plane
     // showed one stale frame: static, uniform, unresponsive to the surface tunables).
-    let Some(surface_image) = images.get(&data.surface_image) else {
-        return;
-    };
-    if surface_image.texture_descriptor.format != TextureFormat::Rgba32Float {
-        return;
+    if let Some(surface_image) = images.get(&data.surface_image) {
+        copy_rgba_surface(
+            &render_device,
+            &render_queue,
+            &data.surface,
+            surface_image,
+            "water_surface_to_texture",
+        );
     }
-    if data.surface.width == 0 || data.surface.height == 0 {
-        return;
+    // SWE preview surface (own texture at the SWE grid resolution; independent of the
+    // SPH surface stream and of the field-vis overlay).
+    if let Some(swe_image) = images.get(&data.swe_surface_image) {
+        copy_rgba_surface(
+            &render_device,
+            &render_queue,
+            &data.swe_surface,
+            swe_image,
+            "swe_surface_to_texture",
+        );
     }
-    let Some(surface_buffer) = &data.surface.buffer else {
-        return;
-    };
-    let surface_bpr = (data.surface.width * core::mem::size_of::<f32>() as u32 * 4).max(256);
-    let mut surf_encoder = render_device.create_command_encoder(&CommandEncoderDescriptor {
-        label: Some("water_surface_to_texture"),
-    });
-    surf_encoder.copy_buffer_to_texture(
-        TexelCopyBufferInfo {
-            buffer: surface_buffer,
-            layout: TexelCopyBufferLayout {
-                offset: data.surface.offset,
-                bytes_per_row: Some(surface_bpr),
-                rows_per_image: None,
-            },
-        },
-        TexelCopyTextureInfo {
-            texture: &surface_image.texture,
-            mip_level: 0,
-            origin: Origin3d::ZERO,
-            aspect: TextureAspect::All,
-        },
-        Extent3d {
-            width: data.surface.width,
-            height: data.surface.height,
-            depth_or_array_layers: 1,
-        },
-    );
-    let surf_cmd = surf_encoder.finish();
-    render_queue.submit(Some(surf_cmd));
 
     // Field-vis stream (F1/F3/F5 overlay), gated by the overlay state.
     if !data.active {

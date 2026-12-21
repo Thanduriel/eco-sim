@@ -32,7 +32,7 @@ use bevy::{
     shader::ShaderRef,
 };
 
-use crate::{domain, gpu, parameters, terrain};
+use crate::{gpu, parameters, terrain};
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::NoFrustumCulling;
 use bevy::light::NotShadowCaster;
@@ -58,6 +58,8 @@ pub struct WaterSurfaceUniform {
     pub center: Vec2,
     /// Domain extent (world units, square).
     pub world_size: f32,
+    /// Surface texture resolution along one axis (texels).
+    pub surface_size: f32,
     /// Water depth (m) at which the surface color saturates to "deep".
     pub depth_scale: f32,
     /// Water depth (m) over which the surface alpha fades in at the shoreline.
@@ -120,6 +122,7 @@ pub fn setup_water_surface(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<WaterSurfaceMaterial>>,
     params: Res<parameters::GeneralParameters>,
+    world: Res<crate::domain::WorldConfig>,
 ) {
     // 257x257 vertices (0.25 m cells, one quad per 0.25 m sim texel): the shader lifts
     // each vertex to the surface height, so the rendered surface follows the texture
@@ -128,14 +131,15 @@ pub fn setup_water_surface(
     // y=0 over half a meter (the visible quad borders).
     let mesh: Mesh = Plane3d::default()
         .mesh()
-        .size(domain::SIZE_F32.x, domain::SIZE_F32.y)
+        .size(world.size_f32(), world.size_f32())
         .subdivisions(255)
         .into();
 
     let material = materials.add(WaterSurfaceMaterial {
         uniform: WaterSurfaceUniform {
-            center: Vec2::new(domain::CENTER.x, domain::CENTER.y),
-            world_size: domain::SIZE_F32.x,
+            center: world.center(),
+            world_size: world.size_f32(),
+            surface_size: 256.0,
             depth_scale: params.water.surface.depth_scale,
             edge_band: params.water.surface.edge_band,
             base_alpha: params.water.surface.base_alpha,
@@ -158,7 +162,7 @@ pub fn setup_water_surface(
         Mesh3d(meshes.add(mesh)),
         MeshMaterial3d(material.clone()),
         // Same placement as the terrain mesh (the plane is centered on the origin).
-        Transform::from_xyz(domain::CENTER.x, 0.0, domain::CENTER.y),
+        Transform::from_xyz(world.center().x, 0.0, world.center().y),
         // CRITICAL: the plane spans the whole domain at y=0 and must NOT cast shadows —
         // as a default shadow-caster it occluded the sun and put the ENTIRE terrain
         // below y=0 in shadow ("darkened basins with a uniform, y=0 height everywhere",
@@ -168,6 +172,45 @@ pub fn setup_water_surface(
         NotShadowCaster,
     ));
     commands.insert_resource(WaterSurfaceAssets { material });
+}
+
+/// Copies the F4 surface tunables into the uniform, returning whether anything changed.
+/// Shared by the SPH surface material and the SWE preview surface (separate materials,
+/// same shader).
+pub fn sync_surface_uniform(
+    u: &mut WaterSurfaceUniform,
+    wp: &parameters::WaterParameters,
+    foam_scale: f32,
+) -> bool {
+    let s = &wp.surface;
+    let target_foam = s.foam * foam_scale;
+    let changed = u.depth_scale != s.depth_scale
+        || u.edge_band != s.edge_band
+        || u.base_alpha != s.base_alpha
+        || u.deep_alpha != s.deep_alpha
+        || u.fresnel_strength != s.fresnel
+        || u.specular_strength != s.specular
+        || u.specular_power != s.spec_power
+        || u.wave_amplitude != s.wave_amplitude
+        || u.wave_size != s.wave_size
+        || u.wave_speed != s.wave_speed
+        || u.foam_strength != target_foam
+        || u.foam_band != s.foam_band;
+    if changed {
+        u.depth_scale = s.depth_scale;
+        u.edge_band = s.edge_band;
+        u.base_alpha = s.base_alpha;
+        u.deep_alpha = s.deep_alpha;
+        u.fresnel_strength = s.fresnel;
+        u.specular_strength = s.specular;
+        u.specular_power = s.spec_power;
+        u.wave_amplitude = s.wave_amplitude;
+        u.wave_size = s.wave_size;
+        u.wave_speed = s.wave_speed;
+        u.foam_strength = target_foam;
+        u.foam_band = s.foam_band;
+    }
+    changed
 }
 
 /// Refreshes the material uniform when the F4 tunables change. Mutating a render asset
@@ -180,34 +223,7 @@ pub fn update_water_surface_uniform(
     let Some(mut material) = materials.get_mut(&assets.material) else {
         return;
     };
-    let wp = &params.water;
-    if material.uniform.depth_scale == wp.surface.depth_scale
-        && material.uniform.edge_band == wp.surface.edge_band
-        && material.uniform.base_alpha == wp.surface.base_alpha
-        && material.uniform.deep_alpha == wp.surface.deep_alpha
-        && material.uniform.fresnel_strength == wp.surface.fresnel
-        && material.uniform.specular_strength == wp.surface.specular
-        && material.uniform.specular_power == wp.surface.spec_power
-        && material.uniform.wave_amplitude == wp.surface.wave_amplitude
-        && material.uniform.wave_size == wp.surface.wave_size
-        && material.uniform.wave_speed == wp.surface.wave_speed
-        && material.uniform.foam_strength == wp.surface.foam
-        && material.uniform.foam_band == wp.surface.foam_band
-    {
-        return;
-    }
-    material.uniform.depth_scale = wp.surface.depth_scale;
-    material.uniform.edge_band = wp.surface.edge_band;
-    material.uniform.base_alpha = wp.surface.base_alpha;
-    material.uniform.deep_alpha = wp.surface.deep_alpha;
-    material.uniform.fresnel_strength = wp.surface.fresnel;
-    material.uniform.specular_strength = wp.surface.specular;
-    material.uniform.specular_power = wp.surface.spec_power;
-    material.uniform.wave_amplitude = wp.surface.wave_amplitude;
-    material.uniform.wave_size = wp.surface.wave_size;
-    material.uniform.wave_speed = wp.surface.wave_speed;
-    material.uniform.foam_strength = wp.surface.foam;
-    material.uniform.foam_band = wp.surface.foam_band;
+    sync_surface_uniform(&mut material.uniform, &params.water, 1.0);
 }
 
 // ---------------------------------------------------------------------------
@@ -304,6 +320,7 @@ pub struct ParticleAssets {
 pub fn setup_particles(
     mut commands: Commands,
     params: Res<parameters::GeneralParameters>,
+    world: Res<crate::domain::WorldConfig>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<ParticleMaterial>>,
     mut shader_buffers: ResMut<Assets<ShaderBuffer>>,
@@ -312,15 +329,15 @@ pub fn setup_particles(
     let wp = &params.water;
     let s = wp.simulation.particle_spacing;
     let (nx, ny, nz) = (
-        (wp.simulation.blob_size[0] / s).ceil() as usize,
-        (wp.simulation.blob_size[1] / s).ceil() as usize,
-        (wp.simulation.blob_size[2] / s).ceil() as usize,
+        (world.blob_size[0] / s).ceil() as usize,
+        (world.blob_size[1] / s).ceil() as usize,
+        (world.blob_size[2] / s).ceil() as usize,
     );
     let blob_num = nx * ny * nz;
-    if blob_num == 0 {
-        return;
-    }
-    let capacity = wp.simulation.max_particles.max(blob_num);
+    // Do NOT early-return when the initial blob is empty (e.g. a zero blob_size
+    // dimension): the particle sprite layer must still exist so the stream brush can
+    // append particles at runtime, and `update_particle_uniform` expects ParticleAssets.
+    let capacity = world.max_particles.max(blob_num).max(1);
 
     // Quad list: 4 vertices per particle. The particle index is carried as a
     // per-vertex ATTRIBUTE (same value for all 4 corners of a quad), and the corner
@@ -391,7 +408,7 @@ pub fn setup_particles(
         NoFrustumCulling,
         // Invisible-without-this lesson: an always-present mesh must not shadow-cast.
         NotShadowCaster,
-        Transform::from_xyz(domain::CENTER.x, 0.0, domain::CENTER.y),
+        Transform::from_xyz(world.center().x, 0.0, world.center().y),
     ));
     commands.insert_resource(ParticleAssets { material });
 

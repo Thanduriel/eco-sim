@@ -2,10 +2,12 @@ use bevy::prelude::*;
 use bevy_egui::egui::Align2;
 use bevy_egui::{EguiContexts, egui};
 use egui_probe::{EguiProbe, Probe};
+use serde::{Deserialize, Serialize};
 
 use crate::grass;
 
-#[derive(EguiProbe, Clone)]
+#[derive(EguiProbe, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GameSpeedParameters {
     /// FPS below which the virtual speed is halved (auto-throttle).
     #[egui_probe(range = 1.0..=240.0 by 1.0)]
@@ -30,7 +32,8 @@ impl Default for GameSpeedParameters {
     }
 }
 
-#[derive(EguiProbe, Clone)]
+#[derive(EguiProbe, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SunParameters {
     /// Seconds of real time per simulated day (only used when `is_moving`).
     #[egui_probe(range = 1.0..=86400.0 by 10.0)]
@@ -47,13 +50,14 @@ impl Default for SunParameters {
     }
 }
 
-#[derive(EguiProbe, Clone, Copy)]
+#[derive(EguiProbe, Clone, Copy, Serialize, Deserialize)]
 pub enum BoundaryCondition {
     Dirichlet(f32),
     Closed,
 }
 
-#[derive(EguiProbe, Clone)]
+#[derive(EguiProbe, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DiffusionParameters {
     #[egui_probe(range = 0.0..=2.0 by 0.001)]
     pub diffusivity: f32,
@@ -61,7 +65,18 @@ pub struct DiffusionParameters {
     pub is_active: bool,
 }
 
-#[derive(EguiProbe, Clone)]
+impl Default for DiffusionParameters {
+    fn default() -> Self {
+        Self {
+            diffusivity: 0.01,
+            bc: BoundaryCondition::Dirichlet(0.5),
+            is_active: true,
+        }
+    }
+}
+
+#[derive(EguiProbe, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GroundParameters {
     pub soil_water: DiffusionParameters,
     /// Effective depth (m) of the soil water reservoir represented by each 2D column.
@@ -77,18 +92,15 @@ pub struct GroundParameters {
 impl Default for GroundParameters {
     fn default() -> Self {
         GroundParameters {
-            soil_water: DiffusionParameters {
-                diffusivity: 0.01,
-                bc: BoundaryCondition::Dirichlet(0.5),
-                is_active: true,
-            },
+            soil_water: DiffusionParameters::default(),
             soil_depth: 2.0,
             soil_porosity: 0.4,
         }
     }
 }
 
-#[derive(EguiProbe, Clone)]
+#[derive(EguiProbe, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WaterSimulationParameters {
     /// Inner integration steps per physics tick (constant, keeps the fixed timestep).
     #[egui_probe(range = 1..=16 by 1)]
@@ -96,20 +108,9 @@ pub struct WaterSimulationParameters {
     /// Initial particle spacing (smaller = more particles).
     #[egui_probe(range = 0.1..=0.5 by 0.01)]
     pub particle_spacing: f32,
-    /// Initial water block extents (x, y, z) placed at the world center.
-    pub blob_size: [f32; 3],
     /// Tangential damping on terrain contact (smooth the dambreak settling).
     #[egui_probe(range = 0.0..=20.0 by 0.1)]
     pub terrain_friction: f32,
-    /// Grid extent in y used for the neighbor cells (particles above this are clamped
-    /// into the top grid layer; the grid spans `max_particle_height + 2h`).
-    #[egui_probe(range = 2.0..=64.0 by 0.5)]
-    pub max_particle_height: f32,
-    /// Total SPH particle budget: the initial blob plus every particle added with the
-    /// stream brush (picking mode `3`, hold right mouse). All per-particle GPU buffers
-    /// are allocated at this capacity at startup; the stream is clamped at it.
-    #[egui_probe(range = 1024..=65536 by 1024)]
-    pub max_particles: usize,
 }
 
 impl Default for WaterSimulationParameters {
@@ -117,15 +118,13 @@ impl Default for WaterSimulationParameters {
         Self {
             substeps: 4,
             particle_spacing: 0.20,
-            blob_size: [8.0, 2.0, 8.0],
             terrain_friction: 3.0,
-            max_particle_height: 8.0,
-            max_particles: 32768,
         }
     }
 }
 
-#[derive(EguiProbe, Clone)]
+#[derive(EguiProbe, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WaterSphParameters {
     /// SPH: rest density ρ0 (kg/m³).
     #[egui_probe(range = 100.0..=2000.0 by 10.0)]
@@ -195,7 +194,8 @@ impl Default for WaterSphParameters {
     }
 }
 
-#[derive(EguiProbe, Clone)]
+#[derive(EguiProbe, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WaterAbsorptionParameters {
     /// Absorb water particles that touch the terrain into the soil-moisture field.
     pub enabled: bool,
@@ -224,7 +224,8 @@ impl Default for WaterAbsorptionParameters {
     }
 }
 
-#[derive(EguiProbe, Clone)]
+#[derive(EguiProbe, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WaterSpawnParameters {
     /// Stream brush: particles emitted per second while the right mouse button is held
     /// (the fractional remainder carries between frames).
@@ -250,7 +251,8 @@ impl Default for WaterSpawnParameters {
     }
 }
 
-#[derive(EguiProbe, Clone)]
+#[derive(EguiProbe, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WaterSurfaceParameters {
     /// Water depth (m) at which the surface color saturates to "deep".
     #[egui_probe(range = 0.5..=10.0 by 0.1)]
@@ -319,7 +321,8 @@ impl Default for WaterSurfaceParameters {
     }
 }
 
-#[derive(EguiProbe, Clone)]
+#[derive(EguiProbe, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WaterParticleParameters {
     /// Render the SPH particles themselves (billboard sprites; debugging + spray).
     pub enabled: bool,
@@ -342,7 +345,8 @@ impl Default for WaterParticleParameters {
     }
 }
 
-#[derive(EguiProbe, Clone)]
+#[derive(EguiProbe, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WaterDebugParameters {
     /// Particle count per splat cell that maps to full color in the F5 overlay.
     ///
@@ -359,13 +363,47 @@ impl Default for WaterDebugParameters {
     }
 }
 
-#[derive(EguiProbe, Clone)]
+#[derive(EguiProbe, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SweParameters {
+    /// Run the finite-volume shallow-water solver (standalone preview for now).
+    pub enabled: bool,
+    /// Manning bed-friction coefficient n (s/m^(1/3)).
+    #[egui_probe(range = 0.0..=0.5 by 0.001)]
+    pub manning: f32,
+    /// Maximum admissible CFL number `dt * max_speed / dx` for the explicit substeps.
+    /// The substep count is derived from this and the cell size every tick.
+    #[egui_probe(range = 0.05..=0.5 by 0.01)]
+    pub max_cfl: f32,
+    /// Hard cap on inner substeps per 60 Hz physics tick (overload safety net).
+    #[egui_probe(range = 1..=64 by 1)]
+    pub max_substeps: u32,
+    /// Render the SWE surface plane (preview; the SPH water stays separate).
+    pub preview: bool,
+}
+
+impl Default for SweParameters {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            manning: 0.03,
+            max_cfl: 0.45,
+            max_substeps: 64,
+            preview: true,
+        }
+    }
+}
+
+#[derive(EguiProbe, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WaterParameters {
     pub is_active: bool,
     #[egui_probe(name = "Simulation")]
     pub simulation: WaterSimulationParameters,
     #[egui_probe(name = "SPH")]
     pub sph: WaterSphParameters,
+    #[egui_probe(name = "Shallow Water")]
+    pub swe: SweParameters,
     #[egui_probe(name = "Absorption")]
     pub absorption: WaterAbsorptionParameters,
     #[egui_probe(name = "Spawning")]
@@ -384,6 +422,7 @@ impl Default for WaterParameters {
             is_active: true,
             simulation: WaterSimulationParameters::default(),
             sph: WaterSphParameters::default(),
+            swe: SweParameters::default(),
             absorption: WaterAbsorptionParameters::default(),
             spawn: WaterSpawnParameters::default(),
             surface: WaterSurfaceParameters::default(),
@@ -393,7 +432,8 @@ impl Default for WaterParameters {
     }
 }
 
-#[derive(Resource, EguiProbe, Clone, Default)]
+#[derive(Resource, EguiProbe, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GeneralParameters {
     pub game_speed: GameSpeedParameters,
     pub sun: SunParameters,

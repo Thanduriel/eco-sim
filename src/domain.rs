@@ -2,10 +2,11 @@ use bevy::math::FloatPow;
 use bevy::prelude::*;
 use glam::{USizeVec2, usizevec2};
 use num_traits::{Bounded, NumAssign};
+use serde::{Deserialize, Serialize};
 use std::ops::{Add, Index, IndexMut, Mul};
 
 // The world size is always a power of two to simplify interpolation between different resolution meshes.
-const SIZE_POW: USizeVec2 = USizeVec2 { x: 6, y: 6 };
+pub const SIZE_POW: USizeVec2 = USizeVec2 { x: 6, y: 6 };
 // fixed world size
 pub const SIZE: USizeVec2 = USizeVec2 {
     x: 1 << (SIZE_POW.x),
@@ -28,6 +29,7 @@ pub const CENTER: Vec2 = Vec2 {
 };
 
 // limits of the world as a rectangle
+#[allow(dead_code)]
 pub const BOUNDS: Rect = Rect {
     min: Vec2 { x: 0.0, y: 0.0 },
     max: Vec2 {
@@ -36,28 +38,144 @@ pub const BOUNDS: Rect = Rect {
     },
 };
 
+/// Startup-only world/grid configuration (loaded from the `startup` section of
+/// `config.ron`). The compile-time `SIZE`/`CENTER` constants above are the 64 m defaults
+/// (kept for tests and as a fallback); the app reads [`WorldConfig`] so map extent,
+/// grid resolutions and the initial water-body footprint can be chosen at startup
+/// without recompiling.
+#[derive(Resource, Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorldConfig {
+    /// World side length in metres (square domain).
+    pub size_m: usize,
+    /// Shallow-water / surface grid resolution along one axis (cells per side).
+    pub swe_resolution: usize,
+    /// Terrain heightmap cell size (m).
+    pub terrain_cell_size: f32,
+    /// Vegetation-density field cell size (m).
+    pub veg_cell_size: f32,
+    /// Soil-moisture field cell size (m).
+    pub soil_cell_size: f32,
+    /// Initial SPH water block extents (x, y, z) in metres, placed at the world centre.
+    /// Also defines the footprint of the SWE preview pool. Startup-only: seeded once by
+    /// `setup_water` / `setup_swe`.
+    pub blob_size: [f32; 3],
+    /// Total SPH particle budget: the initial blob plus every particle added with the
+    /// stream brush. All per-particle GPU buffers are allocated at this capacity at
+    /// startup; the stream is clamped at it.
+    pub max_particles: usize,
+    /// Neighbor-grid ceiling in y (particles above this are clamped into the top grid
+    /// layer; the grid spans `max_particle_height + 2h`). Allocated at startup.
+    pub max_particle_height: f32,
+    /// Depth (m) of the initial SWE pool above the local terrain maximum at setup.
+    pub swe_initial_depth: f32,
+}
+
+impl Default for WorldConfig {
+    fn default() -> Self {
+        Self {
+            size_m: SIZE.x,
+            swe_resolution: 512,
+            terrain_cell_size: 0.125,
+            veg_cell_size: 0.125,
+            soil_cell_size: 0.25,
+            blob_size: [8.0, 2.0, 8.0],
+            max_particles: 32768,
+            max_particle_height: 8.0,
+            swe_initial_depth: 1.0,
+        }
+    }
+}
+
+impl WorldConfig {
+    /// Clamps deserialized startup values to sane ranges. Grid sizes are rounded to a
+    /// multiple of 16 (the kernel launch tile); invalid cell sizes fall back to their
+    /// defaults.
+    pub fn normalized(mut self) -> Self {
+        let defaults = Self::default();
+        self.size_m = self.size_m.max(16);
+        let swe = self.swe_resolution.clamp(16, 4096);
+        self.swe_resolution = swe.div_ceil(16) * 16;
+        let cell = |v: f32, fallback: f32| {
+            if v.is_finite() && v >= 0.02 { v } else { fallback }
+        };
+        self.terrain_cell_size = cell(self.terrain_cell_size, defaults.terrain_cell_size);
+        self.veg_cell_size = cell(self.veg_cell_size, defaults.veg_cell_size);
+        self.soil_cell_size = cell(self.soil_cell_size, defaults.soil_cell_size);
+        for (b, d) in self.blob_size.iter_mut().zip(defaults.blob_size) {
+            *b = if b.is_finite() { b.max(0.0) } else { d };
+        }
+        self.max_particles = self.max_particles.max(1);
+        self.max_particle_height = if self.max_particle_height.is_finite() && self.max_particle_height > 0.0 {
+            self.max_particle_height
+        } else {
+            defaults.max_particle_height
+        };
+        self.swe_initial_depth = if self.swe_initial_depth.is_finite() {
+            self.swe_initial_depth.max(0.0)
+        } else {
+            defaults.swe_initial_depth
+        };
+        self
+    }
+
+    pub fn size_f32(&self) -> f32 {
+        self.size_m as f32
+    }
+
+    pub fn world_size(&self) -> Vec2 {
+        Vec2::splat(self.size_f32())
+    }
+
+    pub fn center(&self) -> Vec2 {
+        Vec2::splat(self.size_f32() * 0.5)
+    }
+
+    #[allow(dead_code)]
+    pub fn bounds(&self) -> Rect {
+        Rect::from_corners(Vec2::ZERO, self.world_size())
+    }
+
+    /// Number of cells along one axis for a requested cell size (at least 1). Rounded
+    /// up to a multiple of 32 so the tiled GPU kernels (soil diffusion launches
+    /// `cells / 32` blocks) cover the whole field with no remainder.
+    pub fn cells_for(&self, cell_size: f32) -> usize {
+        let n = ((self.size_f32() / cell_size).round() as usize).max(1);
+        n.div_ceil(32) * 32
+    }
+}
+
 // Generic field defined on the whole domain
 pub struct Field<T> {
     pub buffer: Vec<T>,
-    pub h: f32, // grid spacing
+    pub h: f32,         // grid spacing
     pub idx_scale: f32, // factor to go from world coordinates to internal coordinates
     pub size: USizeVec2,
+    /// Physical extent of the field (metres). The default constructors use the 64 m
+    /// compile-time world; `from_cells` carries a runtime extent.
+    pub world_size: Vec2,
 }
 
 impl<T: Default + Copy + NumAssign> Field<T> {
     // @param subdivisions Number of subdivisions of the domain to get the resolution of this field. A negative number instead coarsens the grid.
+    #[allow(dead_code)]
     pub fn new(subdivisions: i32, initial_val: T) -> Self {
         let size = USizeVec2::new(
             1 << (SIZE_POW.x as i32 + subdivisions) as usize,
             1 << (SIZE_POW.y as i32 + subdivisions) as usize,
         );
+        Self::from_cells(size, SIZE_F32, initial_val)
+    }
 
+    /// Field with an explicit cell count and physical extent (used with [`WorldConfig`]).
+    pub fn from_cells(size: USizeVec2, world_size: Vec2, initial_val: T) -> Self {
+        assert!(size.x > 0 && size.y > 0 && world_size.x > 0.0 && world_size.y > 0.0);
         Field {
             buffer: vec![initial_val; size.x * size.y],
-            //       subdivisions: subdivisions,
-            h: SIZE_F32.x / size.x as f32,
-            idx_scale: 2.0_f32.powf(subdivisions as f32),
-            size: size,
+            h: world_size.x / size.x as f32,
+            idx_scale: size.x as f32 / world_size.x,
+            size,
+            world_size,
         }
     }
 

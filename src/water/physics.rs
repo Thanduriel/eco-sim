@@ -2962,6 +2962,11 @@ pub(super) fn sph_tick(
     dt: f32,
     substeps: usize,
 ) {
+    if p.num == 0 {
+        // Initial blob disabled (or all particles absorbed): nothing to step. Appended
+        // particles are initialized by `append_particles` and picked up next tick.
+        return;
+    }
     let dim = LAUNCH_DIM;
     let SphParams {
         h, neighbor, domain, gravity, friction, boundary, xsph, diffusion, ..
@@ -3170,6 +3175,7 @@ pub fn setup_water(
     gpu_context: Res<gpu::GpuContext>,
     terrain_query: Query<&terrain::Terrain>,
     parameters: Res<parameters::GeneralParameters>,
+    world: Res<crate::domain::WorldConfig>,
 ) {
     let Ok(terrain) = terrain_query.single() else {
         return;
@@ -3178,9 +3184,9 @@ pub fn setup_water(
     let client = &gpu_context.client;
 
     let (sx, sy, sz) = (
-        params.simulation.blob_size[0],
-        params.simulation.blob_size[1],
-        params.simulation.blob_size[2],
+        world.blob_size[0],
+        world.blob_size[1],
+        world.blob_size[2],
     );
     let s = params.simulation.particle_spacing;
     let (nx, ny, nz) = (
@@ -3191,9 +3197,10 @@ pub fn setup_water(
     let num = nx * ny * nz;
     // The stream brush appends particles at runtime, so every per-particle buffer (and
     // the grid list) is allocated at the full budget, not the initial blob size.
-    let capacity = params.simulation.max_particles.max(num);
-    let cx = crate::domain::CENTER.x;
-    let cz = crate::domain::CENTER.y;
+    // `num` may be 0 (initial blob disabled via a zero blob_size dimension).
+    let capacity = world.max_particles.max(num).max(1);
+    let cx = world.center().x;
+    let cz = world.center().y;
     // Float the blob above the LOCAL terrain: a fixed base_y can be below the ridge
     // surface, where the half-space density correction sees d ~ 0 (c -> 0.5) and doubles
     // the density -> Tait EoS explosion at startup (particles to 30+ m, then tunneling
@@ -3243,12 +3250,16 @@ pub fn setup_water(
     let acc_b = client.empty(per_particle);
     let xsph_delta = client.empty(per_particle);
     let press_cache = client.empty(per_particle);
-    client.write(&pos_a, bytes(&pos));
-    client.write(&vel_a, bytes(&vel));
-    client.write(
-        &rho_prev,
-        bytes(&vec![params.sph.fluid_density; num * 4]),
-    );
+    // An empty initial blob has no host data to upload; its buffers stay empty until
+    // `append_particles` initializes appended slots.
+    if num > 0 {
+        client.write(&pos_a, bytes(&pos));
+        client.write(&vel_a, bytes(&vel));
+        client.write(
+            &rho_prev,
+            bytes(&vec![params.sph.fluid_density; num * 4]),
+        );
+    }
 
     let terrain_size = terrain.height_map.size;
     let terrain_bytes = terrain.height_map.buffer.len() * core::mem::size_of::<f32>();
@@ -3266,10 +3277,10 @@ pub fn setup_water(
     // of it into a single cell layer (measured +40-60% tick cost for sunken pools).
     let terrain_min = terrain.height_map.buffer.iter().copied().fold(f32::INFINITY, f32::min);
     let grid_y0 = terrain_min.min(0.0) - cell_size;
-    let cells_x = (crate::domain::SIZE_F32.x / cell_size).ceil() as usize;
+    let cells_x = (world.size_f32() / cell_size).ceil() as usize;
     let cells_y =
-        ((params.simulation.max_particle_height - grid_y0 + cell_size) / cell_size).ceil() as usize;
-    let cells_z = (crate::domain::SIZE_F32.y / cell_size).ceil() as usize;
+        ((world.max_particle_height - grid_y0 + cell_size) / cell_size).ceil() as usize;
+    let cells_z = (world.size_f32() / cell_size).ceil() as usize;
     let cells = cells_x * cells_y * cells_z;
     let grid_counts = client.empty(cells * core::mem::size_of::<u32>());
     let grid_scan = client.empty((cells + 1) * core::mem::size_of::<u32>());
@@ -3321,7 +3332,7 @@ pub fn setup_water(
                 BufferArg::from_raw_parts(
                     surface_tension.clone(), splat_cells * splat_cells,
                 ),
-                crate::domain::SIZE_F32.x / splat_cells as f32,
+                world.size_f32() / splat_cells as f32,
                 splat_cells,
             );
         }
@@ -3450,6 +3461,7 @@ fn gpu_buffer_of(client: &Client, handle: &Handle) -> (cubecl::wgpu::wgpu::Buffe
 pub fn run_water(
     params: Res<parameters::GeneralParameters>,
     gpu_context: Res<gpu::GpuContext>,
+    world: Res<crate::domain::WorldConfig>,
     particles: Option<ResMut<WaterParticles>>,
     mut soil_gpu: ResMut<crate::diffusion::SoilGpu>,
     mut absorb_scratch: Local<Option<AbsorbScratch>>,
@@ -3482,7 +3494,7 @@ pub fn run_water(
     let dt =
         1.0 / parameters::PHYSICS_TICKS_PER_SEC as f32 / sub as f32;
     let s = wp.simulation.particle_spacing;
-    let sph = SphParams::from_water_parameters(wp, s, crate::domain::SIZE_F32.x);
+    let sph = SphParams::from_water_parameters(wp, s, world.size_f32());
 
     // Runtime parameter edits (F4) change the density/pressure evaluation: the cached
     // press_cache and the reused evaluations of `sph_tick` become stale. Only the
@@ -3505,7 +3517,7 @@ pub fn run_water(
     // Soil absorption: once per physics tick (not per substep, so the probability does
     // not depend on the auto-scaled substep count). The probability reads the uploaded
     // soil INPUT snapshot; deposits atomically add into the diffused OUTPUT buffer.
-    if wp.absorption.enabled && gpu_context.supports_f32_atomics {
+    if p.num > 0 && wp.absorption.enabled && gpu_context.supports_f32_atomics {
         let ground = &params.ground;
         if let Some(bufs) = soil_gpu.buffers.as_mut() {
             let capacity = p.capacity;
@@ -3541,7 +3553,7 @@ pub fn run_water(
                         soil_inv_h,
                         p.terrain_x,
                         p.terrain_y,
-                        crate::domain::SIZE_F32.x,
+                        world.size_f32(),
                         num,
                         tick,
                         s,
@@ -3631,6 +3643,7 @@ pub fn run_water(
 pub fn publish_water(
     params: Res<parameters::GeneralParameters>,
     gpu_context: Res<gpu::GpuContext>,
+    world: Res<crate::domain::WorldConfig>,
     terrain_assets: Res<terrain::TerrainAssets>,
     mut field_vis_gpu: ResMut<gpu::FieldVisGpuData>,
     particles: Option<Res<WaterParticles>>,
@@ -3668,16 +3681,18 @@ pub fn publish_water(
                 BufferArg::from_raw_parts(p.splat_counts.clone(), cells_sq),
                 p.cells,
             );
-            particle_to_splat::launch_unchecked::<u32, f32>(
-                client,
-                CubeCount::Static(p.num.div_ceil(dim as usize) as u32, 1, 1),
-                CubeDim::new_1d(dim),
-                BufferArg::from_raw_parts(cur_pos.clone(), p.num),
-                BufferArg::from_raw_parts(p.splat_counts.clone(), p.cells * p.cells),
-                crate::domain::SIZE_F32.x,
-                p.cells as f32,
-                p.num,
-            );
+            if p.num > 0 {
+                particle_to_splat::launch_unchecked::<u32, f32>(
+                    client,
+                    CubeCount::Static(p.num.div_ceil(dim as usize) as u32, 1, 1),
+                    CubeDim::new_1d(dim),
+                    BufferArg::from_raw_parts(cur_pos.clone(), p.num),
+                    BufferArg::from_raw_parts(p.splat_counts.clone(), p.cells * p.cells),
+                    world.size_f32(),
+                    p.cells as f32,
+                    p.num,
+                );
+            }
             counts_to_texels::launch_unchecked::<u32, f32>(
                 client,
                 CubeCount::Static(cells_sq.div_ceil(dim as usize) as u32, 1, 1),
@@ -3723,19 +3738,21 @@ pub fn publish_water(
             BufferArg::from_raw_parts(p.surface_max_full.clone(), cells_sq),
             cells_sq,
         );
-        particle_to_surface::launch_unchecked::<f32, u32>(
-            client,
-            CubeCount::Static(p.num.div_ceil(dim as usize) as u32, 1, 1),
-            CubeDim::new_1d(dim),
-            BufferArg::from_raw_parts(cur_pos.clone(), p.num),
-            BufferArg::from_raw_parts(p.surface_max.clone(), p.cells * p.cells),
-            BufferArg::from_raw_parts(p.surface_max_full.clone(), p.cells * p.cells),
-            crate::domain::SIZE_F32.x,
-            p.cells,
-            p.num,
-            wp.simulation.max_particle_height + 2.0 * (wp.simulation.particle_spacing * wp.sph.smoothing_ratio),
-            SURFACE_MIN_Y,
-        );
+        if p.num > 0 {
+            particle_to_surface::launch_unchecked::<f32, u32>(
+                client,
+                CubeCount::Static(p.num.div_ceil(dim as usize) as u32, 1, 1),
+                CubeDim::new_1d(dim),
+                BufferArg::from_raw_parts(cur_pos.clone(), p.num),
+                BufferArg::from_raw_parts(p.surface_max.clone(), p.cells * p.cells),
+                BufferArg::from_raw_parts(p.surface_max_full.clone(), p.cells * p.cells),
+                world.size_f32(),
+                p.cells,
+                p.num,
+                world.max_particle_height + 2.0 * (wp.simulation.particle_spacing * wp.sph.smoothing_ratio),
+                SURFACE_MIN_Y,
+            );
+        }
         surface_dilate::launch_unchecked::<u32>(
             client,
             CubeCount::Static(cells_sq.div_ceil(dim as usize) as u32, 1, 1),
@@ -3753,7 +3770,7 @@ pub fn publish_water(
             CubeDim::new_1d(dim),
             BufferArg::from_raw_parts(p.surface_max.clone(), p.cells * p.cells),
             BufferArg::from_raw_parts(p.surface_tension.clone(), p.cells * p.cells),
-            crate::domain::SIZE_F32.x / p.cells as f32,
+            world.size_f32() / p.cells as f32,
             p.cells,
         );
         surface_to_texels::launch_unchecked::<f32, u32>(
@@ -3763,7 +3780,7 @@ pub fn publish_water(
             BufferArg::from_raw_parts(p.surface_dil.clone(), p.cells * p.cells),
             BufferArg::from_raw_parts(p.terrain.clone(), p.terrain_x * p.terrain_y),
             BufferArg::from_raw_parts(p.surface.clone(), p.cells * p.cells * 4),
-            crate::domain::SIZE_F32.x,
+            world.size_f32(),
             p.cells,
             p.terrain_x,
             p.terrain_y,

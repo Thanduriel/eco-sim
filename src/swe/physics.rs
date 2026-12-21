@@ -1,0 +1,449 @@
+//! Finite-volume shallow-water solver (cell-centred, first order).
+//!
+//! Conserved cell state is `(h, hu, hv)` (depth and discharges per unit width) on a
+//! uniform square grid with bed elevation `b`. One explicit step:
+//!
+//! 1. **Well-balanced hydrostatic reconstruction** (Audusse et al.): at every face the
+//!    face bed is `b_f = max(b_L, b_R)` and each side is lowered to
+//!    `h* = max(0, h + b - b_f)` while keeping its velocity. HLL flux on the
+//!    reconstructed states; the bed discontinuity left over inside a cell becomes the
+//!    hydrostatic source `±½g(h² - h*²)` on the normal momentum.
+//! 2. **HLL** with Davis wave-speed estimates (`u ± c`, `c = √(gh)`), dry-bed safe.
+//! 3. **Semi-implicit Manning friction** (`u ← u / (1 + dt·g·n²·|u|/h^(4/3))`).
+//!
+//! A lake at rest (`h + b = const`, `u = v = 0`) is balanced to roundoff, including at
+//! wet/dry shorelines; HLL + hydrostatic reconstruction is positivity preserving under
+//! CFL ≤ 0.5. Closed walls are reflective (zero mass flux, wall pressure `½gh²`);
+//! periodic boundaries wrap for the analytic tests.
+//!
+//! The kernel is generic over `F` so the same code runs on the cubecl CPU runtime and on
+//! the production wgpu device (the test battery runs both).
+
+use cubecl::prelude::*;
+use cubecl::server::Handle;
+
+pub const GRAVITY: f32 = 9.81;
+/// Depth below which a cell is treated as dry (no velocity, no reconstructed flux).
+pub const H_DRY: f32 = 1e-4;
+/// Static render threshold: cells shallower than this are not drawn as water. Thin
+/// numerical films left on slopes by the first-order wetting front stay in the solver
+/// (mass-conserving) but must not produce a visible sheet hugging/clipping the terrain.
+pub const RENDER_MIN_DEPTH: f32 = 0.01;
+/// Floor used to avoid dividing by a vanishing wave-speed difference.
+const SPEED_EPS: f32 = 1e-6;
+
+/// Number of explicit substeps needed for one physics tick at the requested maximum
+/// CFL: `dt = cfl * dx / max_speed`, `n = ceil(dt_tick / dt)`, clamped to
+/// `[1, max_substeps]`. The hard cap is the overload safety net: when even the cap is
+/// not enough the effective CFL rises above `max_cfl` (smooth slow-motion is preferred
+/// to freezing the app; the UI exposes both knobs).
+pub fn substeps_for_cfl(
+    dt_tick: f32,
+    dx: f32,
+    max_speed: f32,
+    max_cfl: f32,
+    max_substeps: u32,
+) -> u32 {
+    let cfl = max_cfl.max(1e-4);
+    let speed = max_speed.max(1e-6);
+    let dt_max = cfl * dx / speed;
+    let needed = (dt_tick / dt_max).ceil().max(1.0);
+    if !needed.is_finite() {
+        return max_substeps.max(1);
+    }
+    (needed as u32).clamp(1, max_substeps.max(1))
+}
+
+/// Conserved state buffers of one SWE grid (SoA: depth and both discharges).
+#[derive(Clone, Debug)]
+pub struct SweState {
+    pub h: Handle,
+    pub hu: Handle,
+    pub hv: Handle,
+}
+
+/// One explicit SWE update: reads `state_in`, writes `state_out`.
+///
+/// `periodic` wraps at the domain edges instead of using closed walls (tests +
+/// convergence benchmarks). `nx`, `ny` and `dx` are runtime: nothing in the solver is
+/// tied to a fixed resolution or world size.
+pub fn launch_swe_step(
+    client: &Client,
+    state_in: &SweState,
+    state_out: &SweState,
+    bed: &Handle,
+    nx: usize,
+    ny: usize,
+    dx: f32,
+    dt: f32,
+    gravity: f32,
+    manning: f32,
+    h_dry: f32,
+    periodic: bool,
+) {
+    let n = nx * ny;
+    let dim = 16u32;
+    unsafe {
+        swe_step_kernel::launch_unchecked::<f32>(
+            client,
+            CubeCount::Static(nx.div_ceil(dim as usize) as u32, ny.div_ceil(dim as usize) as u32, 1),
+            CubeDim::new_2d(dim, dim),
+            BufferArg::from_raw_parts(state_in.h.clone(), n),
+            BufferArg::from_raw_parts(state_in.hu.clone(), n),
+            BufferArg::from_raw_parts(state_in.hv.clone(), n),
+            BufferArg::from_raw_parts(state_out.h.clone(), n),
+            BufferArg::from_raw_parts(state_out.hu.clone(), n),
+            BufferArg::from_raw_parts(state_out.hv.clone(), n),
+            BufferArg::from_raw_parts(bed.clone(), n),
+            f32::new(dt),
+            f32::new(dx),
+            f32::new(gravity),
+            f32::new(manning),
+            f32::new(h_dry),
+            nx,
+            ny,
+            if periodic { 1u32 } else { 0u32 },
+        );
+    }
+}
+
+/// One explicit finite-volume SWE step, fused into a single kernel.
+///
+/// Each cell evaluates its four faces. The shared face between two cells is evaluated
+/// twice from the identical ordered states `(L, R)`, so the fluxes are bit-identical and
+/// the update is conservative. The loop over the four faces is direction-agnostic:
+/// face-aligned `(normal, tangential)` velocities are mapped back to `(u, v)` after the
+/// HLL solve.
+#[allow(unused_assignments)]
+#[cube(launch_unchecked)]
+pub fn swe_step_kernel<F: Float + LaunchArg>(
+    h: &[F],
+    hu: &[F],
+    hv: &[F],
+    h_out: &mut [F],
+    hu_out: &mut [F],
+    hv_out: &mut [F],
+    bed: &[F],
+    dt: F,
+    dx: F,
+    gravity: F,
+    manning: F,
+    h_dry: F,
+    nx: usize,
+    ny: usize,
+    periodic: u32,
+) {
+    let x = ABSOLUTE_POS_X as usize;
+    let y = ABSOLUTE_POS_Y as usize;
+    if x >= nx || y >= ny {
+        terminate!();
+    }
+
+    let idx = x + y * nx;
+    let h_i = h[idx];
+    let hu_i = hu[idx];
+    let hv_i = hv[idx];
+    let b_i = bed[idx];
+    let h_i_eff = if h_i > h_dry { h_i } else { F::new(0.0_f32) };
+
+    let zero = F::new(0.0_f32);
+    let one = F::new(1.0_f32);
+    let half = F::new(0.5_f32);
+    let g_half = half * gravity;
+
+    // Accumulated flux divergence (per axis) and bed-slope source (per momentum axis).
+    let mut div_h = zero;
+    let mut div_hu = zero;
+    let mut div_hv = zero;
+    let mut src_hu = zero;
+    let mut src_hv = zero;
+
+    for face in 0usize..4usize {
+        let dir = face / 2; // 0 = x axis, 1 = y axis
+        let positive = face % 2 == 0; // +axis face (east / north) vs -axis (west / south)
+        let sign = if positive { one } else { -one };
+
+        // Neighbour cell; `inside == false` means a closed wall at the domain edge.
+        let mut nxi = x;
+        let mut nyi = y;
+        let mut inside = true;
+        if dir == 0 {
+            if positive {
+                if x + 1 < nx {
+                    nxi = x + 1;
+                } else if periodic != 0 {
+                    nxi = 0;
+                } else {
+                    inside = false;
+                }
+            } else if x > 0 {
+                nxi = x - 1;
+            } else if periodic != 0 {
+                nxi = nx - 1;
+            } else {
+                inside = false;
+            }
+        } else if positive {
+            if y + 1 < ny {
+                nyi = y + 1;
+            } else if periodic != 0 {
+                nyi = 0;
+            } else {
+                inside = false;
+            }
+        } else if y > 0 {
+            nyi = y - 1;
+        } else if periodic != 0 {
+            nyi = ny - 1;
+        } else {
+            inside = false;
+        }
+
+        // Face-aligned flux (mass, normal momentum, tangential momentum) in the +axis
+        // orientation, and the cell's own reconstructed depth used by the bed source.
+        let mut f_m = zero;
+        let mut f_n = zero;
+        let mut f_t = zero;
+        let mut own_h_rec = h_i_eff;
+
+        if inside {
+            let nidx = nxi + nyi * nx;
+            let h_nb = h[nidx];
+            let hu_nb = hu[nidx];
+            let hv_nb = hv[nidx];
+            let b_nb = bed[nidx];
+
+            // Ordered (L, R) states: L is the lower-index cell along the face normal.
+            let is_left = positive;
+            let mut h_l = h_i;
+            let mut hu_l = hu_i;
+            let mut hv_l = hv_i;
+            let mut b_l = b_i;
+            let mut h_r = h_nb;
+            let mut hu_r = hu_nb;
+            let mut hv_r = hv_nb;
+            let mut b_r = b_nb;
+            if !is_left {
+                h_l = h_nb;
+                hu_l = hu_nb;
+                hv_l = hv_nb;
+                b_l = b_nb;
+                h_r = h_i;
+                hu_r = hu_i;
+                hv_r = hv_i;
+                b_r = b_i;
+            }
+
+            // Normal/tangential velocities of each side (zero when dry).
+            let h_l_eff = if h_l > h_dry { h_l } else { zero };
+            let h_r_eff = if h_r > h_dry { h_r } else { zero };
+            let mut un_l = zero;
+            let mut ut_l = zero;
+            if h_l_eff > zero {
+                if dir == 0 {
+                    un_l = hu_l / h_l_eff;
+                    ut_l = hv_l / h_l_eff;
+                } else {
+                    un_l = hv_l / h_l_eff;
+                    ut_l = hu_l / h_l_eff;
+                }
+            }
+            let mut un_r = zero;
+            let mut ut_r = zero;
+            if h_r_eff > zero {
+                if dir == 0 {
+                    un_r = hu_r / h_r_eff;
+                    ut_r = hv_r / h_r_eff;
+                } else {
+                    un_r = hv_r / h_r_eff;
+                    ut_r = hu_r / h_r_eff;
+                }
+            }
+
+            // Hydrostatic reconstruction at the face.
+            let b_face = if b_l > b_r { b_l } else { b_r };
+            let h_l_rec = {
+                let lowered = h_l_eff + b_l - b_face;
+                if h_l_eff > zero {
+                    if lowered > zero { lowered } else { zero }
+                } else {
+                    zero
+                }
+            };
+            let h_r_rec = {
+                let lowered = h_r_eff + b_r - b_face;
+                if h_r_eff > zero {
+                    if lowered > zero { lowered } else { zero }
+                } else {
+                    zero
+                }
+            };
+            own_h_rec = if is_left { h_l_rec } else { h_r_rec };
+
+            // Reconstructed conserved states (velocities preserved).
+            let qn_l = h_l_rec * un_l;
+            let qn_r = h_r_rec * un_r;
+            let qt_l = h_l_rec * ut_l;
+            let qt_r = h_r_rec * ut_r;
+
+            let p_l = g_half * h_l_rec * h_l_rec;
+            let p_r = g_half * h_r_rec * h_r_rec;
+            let fl_m = qn_l;
+            let fl_n = qn_l * un_l + p_l;
+            let fl_t = qn_l * ut_l;
+            let fr_m = qn_r;
+            let fr_n = qn_r * un_r + p_r;
+            let fr_t = qn_r * ut_r;
+
+            let c_l = (gravity * h_l_rec).sqrt();
+            let c_r = (gravity * h_r_rec).sqrt();
+            let sl_a = un_l - c_l;
+            let sl_b = un_r - c_r;
+            let sl = if sl_a < sl_b { sl_a } else { sl_b };
+            let sr_a = un_l + c_l;
+            let sr_b = un_r + c_r;
+            let sr = if sr_a > sr_b { sr_a } else { sr_b };
+
+            let both_dry = h_l_rec + h_r_rec <= F::new(1e-8_f32);
+            if both_dry {
+                f_m = zero;
+                f_n = zero;
+                f_t = zero;
+            } else if sl >= zero {
+                f_m = fl_m;
+                f_n = fl_n;
+                f_t = fl_t;
+            } else if sr <= zero {
+                f_m = fr_m;
+                f_n = fr_n;
+                f_t = fr_t;
+            } else if sr - sl <= F::new(SPEED_EPS) {
+                f_m = zero;
+                f_n = zero;
+                f_t = zero;
+            } else {
+                // HLL: (sr*F_L - sl*F_R + sl*sr*(U_R - U_L)) / (sr - sl)
+                let inv = one / (sr - sl);
+                let slsr = sl * sr;
+                f_m = (sr * fl_m - sl * fr_m + slsr * (h_r_rec - h_l_rec)) * inv;
+                f_n = (sr * fl_n - sl * fr_n + slsr * (qn_r - qn_l)) * inv;
+                f_t = (sr * fl_t - sl * fr_t + slsr * (qt_r - qt_l)) * inv;
+            }
+        } else {
+            // Closed wall: no mass flux, pressure force on the cell, no tangential flux.
+            f_m = zero;
+            f_n = g_half * h_i_eff * h_i_eff;
+            f_t = zero;
+            own_h_rec = h_i_eff;
+        }
+
+        // Bed source for this cell from the leftover bed discontinuity at this face.
+        // East/north face: -½g(h² - h*²); west/south face: +½g(h² - h*²).
+        let src = -sign * g_half * (h_i_eff * h_i_eff - own_h_rec * own_h_rec);
+
+        if dir == 0 {
+            div_h = div_h + sign * f_m;
+            div_hu = div_hu + sign * f_n;
+            div_hv = div_hv + sign * f_t;
+            src_hu = src_hu + src;
+        } else {
+            div_h = div_h + sign * f_m;
+            div_hv = div_hv + sign * f_n;
+            div_hu = div_hu + sign * f_t;
+            src_hv = src_hv + src;
+        }
+    }
+
+    // Explicit update (flux divergence + hydrostatic source).
+    let mut h_new = h_i - dt / dx * div_h;
+    let mut hu_new = hu_i - dt / dx * div_hu + dt / dx * src_hu;
+    let mut hv_new = hv_i - dt / dx * div_hv + dt / dx * src_hv;
+
+    // Positivity guard (HLL + CFL keeps h >= 0; this only catches roundoff).
+    if h_new < zero {
+        h_new = zero;
+        hu_new = zero;
+        hv_new = zero;
+    }
+
+    // Semi-implicit Manning friction: u ← u / (1 + dt*g*n²*|u|/h^(4/3)).
+    if h_new > h_dry {
+        let u = hu_new / h_new;
+        let v = hv_new / h_new;
+        let speed = (u * u + v * v).sqrt();
+        let n2 = manning * manning;
+        let h43 = h_new.powf(F::new(4.0_f32 / 3.0_f32));
+        let denom = one + dt * gravity * n2 * speed / h43;
+        hu_new = hu_new / denom;
+        hv_new = hv_new / denom;
+    } else {
+        hu_new = zero;
+        hv_new = zero;
+    }
+
+    h_out[idx] = h_new;
+    hu_out[idx] = hu_new;
+    hv_out[idx] = hv_new;
+}
+
+/// Converts the SWE state into the water-surface render stream: one `Rgba32Float` texel
+/// per cell `[surface_height, depth, coverage, 0]`. Cells deeper than `h_vis`
+/// ([`RENDER_MIN_DEPTH`]) carry `b + h` (the actual free surface) and coverage 1; cells
+/// at/below the static render threshold are pinned below the terrain with coverage 0 so
+/// thin numerical films never render as a sheet on slopes, while the shader's
+/// coverage-weighted sampling clips the shoreline geometrically against the terrain.
+pub fn launch_swe_to_texels(
+    client: &Client,
+    state: &SweState,
+    bed: &Handle,
+    texels: &Handle,
+    nx: usize,
+    ny: usize,
+    h_vis: f32,
+) {
+    let n = nx * ny;
+    let dim = 16u32;
+    unsafe {
+        swe_to_texels_kernel::launch_unchecked::<f32>(
+            client,
+            CubeCount::Static(nx.div_ceil(dim as usize) as u32, ny.div_ceil(dim as usize) as u32, 1),
+            CubeDim::new_2d(dim, dim),
+            BufferArg::from_raw_parts(state.h.clone(), n),
+            BufferArg::from_raw_parts(bed.clone(), n),
+            BufferArg::from_raw_parts(texels.clone(), n * 4),
+            nx,
+            ny,
+            f32::new(h_vis),
+        );
+    }
+}
+
+#[cube(launch_unchecked)]
+pub fn swe_to_texels_kernel<F: Float + LaunchArg>(
+    h: &[F],
+    bed: &[F],
+    out: &mut [F],
+    nx: usize,
+    ny: usize,
+    h_vis: F,
+) {
+    let x = ABSOLUTE_POS_X as usize;
+    let y = ABSOLUTE_POS_Y as usize;
+    if x >= nx || y >= ny {
+        terminate!();
+    }
+    let idx = x + y * nx;
+    let h_i = h[idx];
+    let b = bed[idx];
+    let base = idx * 4;
+    if h_i > h_vis {
+        out[base] = b + h_i;
+        out[base + 1] = h_i;
+        out[base + 2] = F::new(1.0_f32);
+    } else {
+        out[base] = b - F::new(0.1_f32);
+        out[base + 1] = F::new(0.0_f32);
+        out[base + 2] = F::new(0.0_f32);
+    }
+    out[base + 3] = F::new(0.0_f32);
+}

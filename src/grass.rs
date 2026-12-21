@@ -6,8 +6,10 @@ use bevy::{
     render::render_resource::{AsBindGroup, PrimitiveTopology},
     shader::ShaderRef,
 };
+use serde::{Deserialize, Serialize};
 
-#[derive(Resource, Clone, egui_probe::EguiProbe)]
+#[derive(Resource, Clone, egui_probe::EguiProbe, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GrassParameters {
     /// Organism lifetime in game-seconds before it dies (age = accumulated delta).
     #[egui_probe(range = 1.0..=600.0 by 5.0)]

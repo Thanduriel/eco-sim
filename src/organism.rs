@@ -1,4 +1,3 @@
-use crate::domain;
 use crate::grass;
 use crate::parameters;
 use crate::{Surface, Terrain};
@@ -124,7 +123,8 @@ pub fn propagate_organisms_system(
 
         let area = Circle::new(general_params.grass.spawn_radius);
         let p = area.sample_interior(&mut rng) + transform.translation.xz();
-        if !domain::BOUNDS.contains(p) {
+        let bounds = Rect::from_corners(Vec2::ZERO, surface.veg_density.world_size);
+        if !bounds.contains(p) {
             continue;
         }
         if surface.veg_density.get_bilinear(p) > 0.5 {
