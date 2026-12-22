@@ -95,6 +95,17 @@ pub struct SoilGpu {
     pub buffers: Option<SoilGpuBuffers>,
 }
 
+impl SoilGpuBuffers {
+    /// Whether this tick produced an output buffer ready for water absorption and the
+    /// ground parameters describe a positive soil water capacity.
+    pub fn absorption_ready(&self, ground: &parameters::GroundParameters) -> bool {
+        self.prepared
+            && self.size_x == self.size_y
+            && ground.soil_depth > 0.0
+            && ground.soil_porosity > 0.0
+    }
+}
+
 impl SoilGpu {
     fn ensure(&mut self, client: &Client, size_x: usize, size_y: usize, h: f32) -> &mut SoilGpuBuffers {
         let stale = self
@@ -155,10 +166,7 @@ pub fn prepare_soil(
     bufs.water_count_valid = false;
 
     // Upload the CPU-authoritative snapshot.
-    let data = cubecl::bytes::Bytes::from_bytes_vec(
-        f32::as_bytes(&surface.soil_moisture.buffer).to_vec(),
-    );
-    client.write(&bufs.input, data);
+    client.write(&bufs.input, gpu::f32_bytes(&surface.soil_moisture.buffer));
 
     let cube_dim = 32u32;
     unsafe {
@@ -212,7 +220,7 @@ pub fn finalize_soil(
     terrain_assets: Res<terrain::TerrainAssets>,
     mut field_vis_gpu: ResMut<gpu::FieldVisGpuData>,
     mut soil_gpu: ResMut<SoilGpu>,
-    particles: Option<ResMut<crate::water::physics::WaterParticles>>,
+    particles: Option<ResMut<crate::water::sph::WaterParticles>>,
 ) {
     let Some(bufs) = soil_gpu.buffers.as_mut() else {
         return;
@@ -265,14 +273,9 @@ pub fn finalize_soil(
     }
 
     // GPU-only presentation: hand the texel buffer to the renderer.
-    let managed = client
-        .get_resource::<cubecl::wgpu::WgpuServer<cubecl::wgpu::AutoCompiler>>(
-            bufs.texels.clone(),
-        )
-        .expect("cubecl buffer should still be alive");
-    let resource = managed.resource();
-    field_vis_gpu.soil.buffer = Some(resource.buffer.clone());
-    field_vis_gpu.soil.offset = resource.offset;
+    let (buffer, offset) = gpu::gpu_buffer_of(client, &bufs.texels);
+    field_vis_gpu.soil.buffer = Some(buffer);
+    field_vis_gpu.soil.offset = offset;
     field_vis_gpu.soil.width = bufs.size_x as u32;
     field_vis_gpu.soil.height = bufs.size_y as u32;
     if field_vis_gpu.image != terrain_assets.field_vis_image {

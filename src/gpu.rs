@@ -18,9 +18,12 @@ use bevy::render::render_resource::{
 use bevy::render::renderer::{RenderAdapter, RenderDevice, RenderQueue};
 use bevy::render::storage::GpuShaderBuffer;
 use bevy::render::texture::GpuImage;
+use bevy::render::view::{ExtractedWindow, SurfaceData};
 use bevy::render::{Render, RenderApp, RenderSystems};
 use cubecl::prelude::*;
 use cubecl::wgpu::wgpu as wgpu;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The cubecl client running on Bevy's wgpu device (and queue).
 #[derive(Resource)]
@@ -30,6 +33,32 @@ pub struct GpuContext {
     /// uses `Atomic<f32>::fetch_add` to deposit into the soil output; without the feature
     /// the absorption pass is skipped (diffusion and particle physics keep working).
     pub supports_f32_atomics: bool,
+}
+
+/// Shared startup gate: the render world sets the flag once every window surface has been
+/// configured and presented, and the main-world sim systems wait on it before submitting
+/// their first cubecl work.
+///
+/// `Surface::configure` waits for the GPU queue to go idle and rejects submissions that
+/// happen while it is running. Bulk cubecl work submitted while the renderer is still
+/// (re)configuring the window surface makes that wait fail and poisons the device — the
+/// reason the sims used to skip a fixed number of startup ticks. Gating on the renderer's
+/// actual initialization is deterministic and does not delay startup on fast machines or
+/// start too early on slow ones.
+#[derive(Resource, Clone, Default, ExtractResource)]
+#[extract_app(RenderApp)]
+pub struct RenderInitialized {
+    ready: Arc<AtomicBool>,
+}
+
+impl RenderInitialized {
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+
+    fn mark_ready(&self) {
+        self.ready.store(true, Ordering::Release);
+    }
 }
 
 /// Pins `client` to ONE cubecl stream (the creating thread's), whichever thread uses it.
@@ -51,6 +80,29 @@ pub fn pin_to_one_stream(client: &mut Client) {
     // SAFETY: cubecl reserves `set_stream` for its own projects because a pinned client
     // shared across threads serializes them onto one stream — exactly the intent here.
     unsafe { client.set_stream(cubecl_environment::stream::StreamId::current()) };
+}
+
+/// Converts a float slice into cubecl upload bytes.
+pub fn f32_bytes(data: &[f32]) -> cubecl::bytes::Bytes {
+    cubecl::bytes::Bytes::from_bytes_vec(f32::as_bytes(data).to_vec())
+}
+
+/// Allocates a cubecl f32 buffer and uploads `data` into it.
+pub fn upload_f32(client: &Client, data: &[f32]) -> cubecl::server::Handle {
+    let handle = client.empty(data.len() * core::mem::size_of::<f32>());
+    client.write(&handle, f32_bytes(data));
+    handle
+}
+
+/// Raw wgpu buffer and byte offset backing a cubecl handle, so the render world can copy
+/// from it directly (`WgpuServer` keeps the cubecl buffer alive via the handle). Panics if
+/// the handle is gone — the sim structures must keep it referenced.
+pub fn gpu_buffer_of(client: &Client, handle: &cubecl::server::Handle) -> (wgpu::Buffer, u64) {
+    let managed = client
+        .get_resource::<cubecl::wgpu::WgpuServer<cubecl::wgpu::AutoCompiler>>(handle.clone())
+        .expect("cubecl buffer should still be alive");
+    let resource = managed.resource();
+    (resource.buffer.clone(), resource.offset)
 }
 
 /// Registers the cubecl wgpu runtime on Bevy's device. Must run after the renderer is
@@ -165,7 +217,7 @@ pub struct FieldVisGpuData {
     pub swe_surface_image: Handle<bevy::image::Image>,
     /// Phase 4: SPH particle render source — the *current* position buffer (4 f32 per
     /// particle), copied GPU-side every frame into the `ShaderBuffer` asset bound by
-    /// `water::render::ParticleMaterial` (no CPU round-trips).
+    /// `water::sph::render::ParticleMaterial` (no CPU round-trips).
     pub particles: ParticleVisSource,
 }
 
@@ -322,7 +374,7 @@ fn copy_field_vis_to_texture(
 }
 
 /// Phase 4: mirror the sim's current particle position buffer (cubecl, `[x,y,z,0]` per
-/// particle) into the `ShaderBuffer` asset that `water::render::ParticleMaterial` binds,
+/// particle) into the `ShaderBuffer` asset that `water::sph::render::ParticleMaterial` binds,
 /// so the point-sprite shader can read live positions. GPU-only, every frame, before the
 /// material bind groups are used.
 fn copy_particles_to_shader_buffer(
@@ -356,13 +408,38 @@ fn copy_particles_to_shader_buffer(
     render_queue.submit(Some(encoder.finish()));
 }
 
-/// Extracts [`FieldVisGpuData`] into the render world and copies it into the
-/// visualization texture each frame (after `GpuImage` assets are prepared).
+/// Marks [`RenderInitialized`] once every extracted window has a configured surface and
+/// the render schedule has finished a frame with it (including the initial present).
+fn mark_render_initialized(
+    ready: Option<Res<RenderInitialized>>,
+    windows: Query<(&ExtractedWindow, Has<SurfaceData>)>,
+) {
+    let Some(ready) = ready else { return };
+    if ready.is_ready() || windows.is_empty() {
+        return;
+    }
+    let all_configured = windows.iter().all(|(window, has_surface)| {
+        has_surface
+            && !window.size_changed
+            && !window.present_mode_changed
+            && !window.needs_initial_present
+            && window.swap_chain_texture_format.is_some()
+    });
+    if all_configured {
+        ready.mark_ready();
+    }
+}
+
+/// Extracts [`FieldVisGpuData`] (and [`RenderInitialized`]) into the render world and
+/// copies the published sim buffers into their render textures each frame (after
+/// `GpuImage` assets are prepared).
 pub struct GpuRenderCopyPlugin;
 
 impl Plugin for GpuRenderCopyPlugin {
     fn build(&self, app: &mut App) {
-        app.add_plugins(ExtractResourcePlugin::<FieldVisGpuData>::default());
+        app.init_resource::<RenderInitialized>()
+            .add_plugins(ExtractResourcePlugin::<FieldVisGpuData>::default())
+            .add_plugins(ExtractResourcePlugin::<RenderInitialized>::default());
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
         render_app.add_systems(
             Render,
@@ -375,6 +452,10 @@ impl Plugin for GpuRenderCopyPlugin {
             copy_particles_to_shader_buffer
                 .in_set(RenderSystems::Prepare)
                 .after(prepare_assets::<GpuShaderBuffer>),
+        );
+        render_app.add_systems(
+            Render,
+            mark_render_initialized.in_set(RenderSystems::PostCleanup),
         );
     }
 }

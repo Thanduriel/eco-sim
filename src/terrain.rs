@@ -429,22 +429,11 @@ pub fn setup_terrain(
     terrain_assets.field_vis_image = images.add(field_vis_image);
 
     // Phase 3: water surface texture (256x256 = the splat cell grid; 0.25 m cells).
-    let mut water_surface_image = Image::new_uninit(
-        Extent3d {
-            width: 256,
-            height: 256,
-            depth_or_array_layers: 1,
-        },
-        TextureDimension::D2,
-        TextureFormat::Rgba32Float,
-        RenderAssetUsages::RENDER_WORLD | RenderAssetUsages::MAIN_WORLD,
-    );
-    water_surface_image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor::nearest());
-    terrain_assets.water_surface_image = images.add(water_surface_image);
+    terrain_assets.water_surface_image = images.add(crate::water::surface::build_surface_image(256, 256));
 
     // Procedural tileable water detail map (normal xy / foam noise / caustics).
     terrain_assets.water_detail_image =
-        images.add(crate::water::render::build_water_detail_image());
+        images.add(crate::water::surface::build_water_detail_image());
 
     // Colormap LUT sampled by the shader (linear space to match `color_map::ColorMap`).
     terrain_assets.color_lut_image = images.add(build_field_color_lut());

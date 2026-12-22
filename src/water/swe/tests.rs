@@ -8,13 +8,11 @@ use super::physics::*;
 use crate::test_util::run_on_all_backends;
 
 fn bytes(data: &[f32]) -> cubecl::bytes::Bytes {
-    cubecl::bytes::Bytes::from_bytes_vec(f32::as_bytes(data).to_vec())
+    crate::gpu::f32_bytes(data)
 }
 
 fn upload(client: &Client, data: &[f32]) -> Handle {
-    let handle = client.empty(data.len() * core::mem::size_of::<f32>());
-    client.write(&handle, bytes(data));
-    handle
+    crate::gpu::upload_f32(client, data)
 }
 
 fn download(client: &Client, handle: &Handle) -> Vec<f32> {

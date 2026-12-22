@@ -1,6 +1,7 @@
-//! Numerical core of the water simulation: weakly-compressible SPH hydrodynamics
-//! (kernels, uniform-grid neighbor search, `run_water`). Rendering lives in
-//! `render.rs`, the analytic test battery in `tests.rs`, the Bevy wiring in `mod.rs`.
+//! Numerical core of the SPH water simulation: weakly-compressible SPH hydrodynamics
+//! (kernels, uniform-grid neighbor search, `setup_water`/`run_water`/`publish_water`).
+//! SPH-specific rendering lives in `render.rs` (shared surface material in
+//! `../surface.rs`), the analytic test battery in `tests.rs`.
 //!
 //! Physics per substep (velocity-Verlet, constant inner step `dt`):
 //!   1. build the uniform neighbor grid  (count -> prefix -> scatter, integer atomics)
@@ -216,8 +217,9 @@ pub struct WaterParticles {
     /// duplicate ids of surviving particles (breaking the deterministic absorption
     /// hash and the sort-undo tests).
     pub next_id: u32,
-    /// False until the startup warm-up gate has passed (so `publish_water` never submits
-    /// GPU work during the renderer's surface-reconfiguration window).
+    /// False until the renderer has initialized its surfaces and the first tick ran (so
+    /// `publish_water` never submits GPU work during the renderer's surface-reconfiguration
+    /// window).
     pub started: bool,
     /// Allocated per-particle capacity (>= `num`). The per-particle buffers and the grid
     /// list are sized at this at startup so particles can be APPENDED at runtime
@@ -3232,8 +3234,6 @@ pub fn setup_water(
     }
     let vel = vec![0.0f32; num * 4];
 
-    let bytes = |data: &Vec<f32>| cubecl::bytes::Bytes::from_bytes_vec(f32::as_bytes(data).to_vec());
-
     let per_particle = capacity * 4 * core::mem::size_of::<f32>();
     let pos_a = client.empty(per_particle);
     let pos_b = client.empty(per_particle);
@@ -3250,18 +3250,18 @@ pub fn setup_water(
     // An empty initial blob has no host data to upload; its buffers stay empty until
     // `append_particles` initializes appended slots.
     if num > 0 {
-        client.write(&pos_a, bytes(&pos));
-        client.write(&vel_a, bytes(&vel));
+        client.write(&pos_a, gpu::f32_bytes(&pos));
+        client.write(&vel_a, gpu::f32_bytes(&vel));
         client.write(
             &rho_prev,
-            bytes(&vec![params.sph.fluid_density; num * 4]),
+            gpu::f32_bytes(&vec![params.sph.fluid_density; num * 4]),
         );
     }
 
     let terrain_size = terrain.height_map.size;
     let terrain_bytes = terrain.height_map.buffer.len() * core::mem::size_of::<f32>();
     let terrain_handle = client.empty(terrain_bytes);
-    client.write(&terrain_handle, bytes(&terrain.height_map.buffer));
+    client.write(&terrain_handle, gpu::f32_bytes(&terrain.height_map.buffer));
 
     // Neighbor grid: cell size = SPH support (2h). Only the water column matters:
     // the vertical extent is capped at the max valid height + 2h headroom, because
@@ -3406,7 +3406,7 @@ pub fn append_particles(
         pos.extend_from_slice(&[v.x, v.y, v.z, (first_id as u64 + k as u64) as f32]);
     }
     // Fresh upload + kernel scatter (see `append_init` for why not host sub-range writes).
-    let src = client.create(cubecl::bytes::Bytes::from_bytes_vec(f32::as_bytes(&pos).to_vec()));
+    let src = client.create(gpu::f32_bytes(&pos));
     let cap = p.capacity;
     unsafe {
         append_init::launch_unchecked::<f32>(
@@ -3439,19 +3439,6 @@ pub fn append_particles(
     n
 }
 
-/// Phase 2 main loop: `substeps` fixed velocity-Verlet steps per physics tick, then refresh
-/// the debug splat and publish the buffer for rendering.
-/// Raw GPU buffer and its byte offset backing a cubecl handle, so the render world can
-/// copy from it directly (`WgpuServer` keeps the cubecl buffer alive via the handle).
-/// Panics if the handle is gone — the sim structures must keep it referenced.
-fn gpu_buffer_of(client: &Client, handle: &Handle) -> (cubecl::wgpu::wgpu::Buffer, u64) {
-    let managed = client
-        .get_resource::<cubecl::wgpu::WgpuServer<cubecl::wgpu::AutoCompiler>>(handle.clone())
-        .expect("cubecl buffer should still be alive");
-    let resource = managed.resource();
-    (resource.buffer.clone(), resource.offset)
-}
-
 /// FixedUpdate stage 2: one SPH tick, then (when enabled) soil absorption and survivor
 /// compaction. Soil preparation/diffusion ran before this system (`prepare_soil`); the
 /// soil readback and visual publication run after (`finalize_soil`, `publish_water`).
@@ -3465,6 +3452,7 @@ pub fn run_water(
     mut absorption_tick: Local<u32>,
     // Runtime-parameter signature for invalidating the reused evaluations.
     mut param_sig: Local<Option<(f32, f32, f32, f32, f32, f32, f32, f32)>>,
+    render_initialized: Res<gpu::RenderInitialized>,
 ) {
     let Some(particles) = particles else { return };
     if !params.water.is_active {
@@ -3474,16 +3462,11 @@ pub fn run_water(
     let mut p = particles;
     let wp = &params.water;
 
-    // The renderer configures its window surface during the first frames, which requires
-    // the GPU queue to be idle; bulk cubecl submissions during that window break wgpu
-    // ("Failed to wait for GPU to come idle before reconfiguring the Surface") and poison
-    // the device. Start the sim once the surfaces have settled.
-    {
-        use std::sync::atomic::{AtomicU32, Ordering};
-        static WARMUP: AtomicU32 = AtomicU32::new(0);
-        if WARMUP.fetch_add(1, Ordering::Relaxed) < 120 {
-            return;
-        }
+    // Don't submit cubecl work while the renderer is still configuring its window
+    // surfaces: configuring waits for the GPU queue to go idle and rejects submissions
+    // that happen meanwhile, poisoning the device.
+    if !render_initialized.is_ready() {
+        return;
     }
     p.started = true;
 
@@ -3517,10 +3500,10 @@ pub fn run_water(
     if p.num > 0 && wp.absorption.enabled && gpu_context.supports_f32_atomics {
         let ground = &params.ground;
         if let Some(bufs) = soil_gpu.buffers.as_mut() {
-            let capacity = p.capacity;
-            let soil_size = bufs.size_x;
-            let num_elem = soil_size * bufs.size_y;
-            if bufs.prepared && soil_size == bufs.size_y && ground.soil_depth > 0.0 && ground.soil_porosity > 0.0 {
+            if bufs.absorption_ready(ground) {
+                let capacity = p.capacity;
+                let soil_size = bufs.size_x;
+                let num_elem = soil_size * bufs.size_y;
                 let scratch = absorb_scratch.get_or_insert_with(|| AbsorbScratch::new(client, capacity));
                 let num = p.num;
                 let dim = LAUNCH_DIM;
@@ -3702,7 +3685,7 @@ pub fn publish_water(
         }
     }
 
-    let (water_buf, water_off) = gpu_buffer_of(client, &p.splat);
+    let (water_buf, water_off) = gpu::gpu_buffer_of(client, &p.splat);
     field_vis_gpu.water.buffer = Some(water_buf);
     field_vis_gpu.water.offset = water_off;
     field_vis_gpu.water.width = p.cells as u32;
@@ -3713,7 +3696,7 @@ pub fn publish_water(
 
     // Phase 4: publish the current particle positions (the sprite layer reads them via
     // `gpu::copy_particles_to_shader_buffer`; the ping-pong buffers hold the same data).
-    let (particle_buf, particle_off) = gpu_buffer_of(client, cur_pos);
+    let (particle_buf, particle_off) = gpu::gpu_buffer_of(client, cur_pos);
     field_vis_gpu.particles.buffer = Some(particle_buf);
     field_vis_gpu.particles.offset = particle_off;
     field_vis_gpu.particles.count = p.num as u32;
@@ -3785,7 +3768,7 @@ pub fn publish_water(
             wp.surface.smooth,
         );
     }
-    let (surface_buf, surface_off) = gpu_buffer_of(client, &p.surface);
+    let (surface_buf, surface_off) = gpu::gpu_buffer_of(client, &p.surface);
     field_vis_gpu.surface.buffer = Some(surface_buf);
     field_vis_gpu.surface.offset = surface_off;
     field_vis_gpu.surface.width = p.cells as u32;

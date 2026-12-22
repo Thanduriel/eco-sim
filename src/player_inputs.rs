@@ -9,7 +9,6 @@ use crate::gpu;
 use crate::grass;
 use crate::organism;
 use crate::parameters;
-use crate::swe;
 use crate::terrain::*;
 use crate::water;
 
@@ -82,7 +81,7 @@ pub fn water_stream_system(
     picking_mode: Res<PickingMode>,
     params: Res<parameters::GeneralParameters>,
     gpu_context: Option<Res<gpu::GpuContext>>,
-    particles: Option<ResMut<water::physics::WaterParticles>>,
+    particles: Option<ResMut<water::sph::WaterParticles>>,
     mut spawn_state: Local<(f32, bool)>, // (fractional spawn budget, capacity-warned)
     time: Res<Time>,
 ) {
@@ -136,7 +135,7 @@ pub fn water_stream_system(
         ) * (2.0 * wp.spawn.radius);
         positions.push(point + Vec3::Y * wp.spawn.height_offset + jitter);
     }
-    water::physics::append_particles(
+    water::sph::append_particles(
         &gpu_context.client,
         &mut particles,
         &positions,
@@ -157,7 +156,7 @@ pub fn swe_stream_system(
     picking_mode: Res<PickingMode>,
     params: Res<parameters::GeneralParameters>,
     gpu_context: Option<Res<gpu::GpuContext>>,
-    swe_gpu: Option<ResMut<swe::SweGpu>>,
+    swe_gpu: Option<ResMut<water::swe::SweGpu>>,
     time: Res<Time>,
 ) {
     if *picking_mode != PickingMode::SweStream {
@@ -186,7 +185,7 @@ pub fn swe_stream_system(
     if depth_add <= 0.0 {
         return;
     }
-    swe::add_water(
+    water::swe::add_water(
         &gpu_context.client,
         &mut swe_gpu,
         point.xz(),

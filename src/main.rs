@@ -28,7 +28,6 @@ mod hud;
 mod organism;
 mod parameters;
 mod player_inputs;
-mod swe;
 mod terrain;
 #[cfg(test)]
 mod test_util;
@@ -56,7 +55,6 @@ fn main() {
         .add_plugins(DefaultPlugins)
         .insert_resource(startup)
         .add_plugins(water::WaterPlugin)
-        .add_plugins(swe::SwePlugin)
         .add_plugins(EguiPlugin::default())
         .add_plugins(CameraControllerPlugin)
         .add_plugins(EntropyPlugin::<WyRand>::default())
@@ -131,10 +129,10 @@ fn main() {
                 organism::update_organisms_system,
                 organism::propagate_organisms_system,
                 diffusion::prepare_soil,
-                swe::run_swe,
-                water::physics::run_water,
+                water::swe::run_swe,
+                water::sph::run_water,
                 diffusion::finalize_soil,
-                water::physics::publish_water,
+                water::sph::publish_water,
             )
                 .chain(),
         )
