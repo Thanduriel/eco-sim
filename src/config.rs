@@ -78,14 +78,14 @@ mod tests {
         assert_eq!(parsed.startup.max_particles, 32768);
         assert_eq!(parsed.startup.max_particle_height, 8.0);
         assert_eq!(parsed.startup.swe_initial_depth, 1.0);
+        assert_eq!(parsed.startup.initial_soil_moisture, 0.1);
         assert_eq!(parsed.runtime.water.swe.max_cfl, 0.45);
         assert_eq!(parsed.runtime.water.simulation.particle_spacing, 0.20);
     }
 
     #[test]
     fn partial_config_uses_defaults() {
-        let parsed: AppConfig =
-            ron::from_str("(runtime: (sun: (is_moving: true)))").unwrap();
+        let parsed: AppConfig = ron::from_str("(runtime: (sun: (is_moving: true)))").unwrap();
         assert!(parsed.runtime.sun.is_moving);
         assert_eq!(parsed.runtime.sun.day_duration, 120.0);
         assert_eq!(parsed.startup.size_m, 64);
@@ -102,7 +102,10 @@ mod tests {
         let world = parsed.startup.normalized();
         assert_eq!(world.size_m, 16);
         assert_eq!(world.swe_resolution, 32);
-        assert_eq!(world.terrain_cell_size, WorldConfig::default().terrain_cell_size);
+        assert_eq!(
+            world.terrain_cell_size,
+            WorldConfig::default().terrain_cell_size
+        );
         assert_eq!(world.blob_size, [4.0, 1.0, 6.0]);
         assert_eq!(world.max_particles, 1);
     }
@@ -115,5 +118,3 @@ mod tests {
         assert_eq!(parsed.runtime.water.swe.max_cfl, 0.45);
     }
 }
-
-

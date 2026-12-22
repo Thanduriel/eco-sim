@@ -69,6 +69,9 @@ pub struct WorldConfig {
     pub max_particle_height: f32,
     /// Depth (m) of the initial SWE pool above the local terrain maximum at setup.
     pub swe_initial_depth: f32,
+    /// Initial soil-moisture saturation in `[0, 1]` (seeds the soil field and the wet-soil
+    /// render texture at startup).
+    pub initial_soil_moisture: f32,
 }
 
 impl Default for WorldConfig {
@@ -83,6 +86,7 @@ impl Default for WorldConfig {
             max_particles: 32768,
             max_particle_height: 8.0,
             swe_initial_depth: 1.0,
+            initial_soil_moisture: 0.1,
         }
     }
 }
@@ -97,7 +101,11 @@ impl WorldConfig {
         let swe = self.swe_resolution.clamp(16, 4096);
         self.swe_resolution = swe.div_ceil(16) * 16;
         let cell = |v: f32, fallback: f32| {
-            if v.is_finite() && v >= 0.02 { v } else { fallback }
+            if v.is_finite() && v >= 0.02 {
+                v
+            } else {
+                fallback
+            }
         };
         self.terrain_cell_size = cell(self.terrain_cell_size, defaults.terrain_cell_size);
         self.veg_cell_size = cell(self.veg_cell_size, defaults.veg_cell_size);
@@ -106,15 +114,21 @@ impl WorldConfig {
             *b = if b.is_finite() { b.max(0.0) } else { d };
         }
         self.max_particles = self.max_particles.max(1);
-        self.max_particle_height = if self.max_particle_height.is_finite() && self.max_particle_height > 0.0 {
-            self.max_particle_height
-        } else {
-            defaults.max_particle_height
-        };
+        self.max_particle_height =
+            if self.max_particle_height.is_finite() && self.max_particle_height > 0.0 {
+                self.max_particle_height
+            } else {
+                defaults.max_particle_height
+            };
         self.swe_initial_depth = if self.swe_initial_depth.is_finite() {
             self.swe_initial_depth.max(0.0)
         } else {
             defaults.swe_initial_depth
+        };
+        self.initial_soil_moisture = if self.initial_soil_moisture.is_finite() {
+            self.initial_soil_moisture.clamp(0.0, 1.0)
+        } else {
+            defaults.initial_soil_moisture
         };
         self
     }

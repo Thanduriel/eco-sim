@@ -75,6 +75,94 @@ impl Default for DiffusionParameters {
     }
 }
 
+/// PBR render tunables for moist soil on the terrain material. Wet soil darkens (water
+/// filling pores reduces internal scattering), shifts slightly warm, loses roughness
+/// (surface films), gains a clearcoat water-film specular layer, flattens its micro
+/// normal detail, and forms glossy slope-gated puddles near saturation.
+#[derive(EguiProbe, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SoilVisualParameters {
+    /// Overall strength of the wet-soil effect (0 = dry terrain appearance).
+    #[egui_probe(range = 0.0..=1.0 by 0.01)]
+    pub strength: f32,
+    /// Soil saturation (0..1) mapped to the dry look.
+    #[egui_probe(range = 0.0..=1.0 by 0.01)]
+    pub dry_ref: f32,
+    /// Soil saturation (0..1) mapped to the fully wet look.
+    #[egui_probe(range = 0.0..=1.0 by 0.01)]
+    pub wet_ref: f32,
+    /// Exponent of the saturation -> wetness curve (1 = linear).
+    #[egui_probe(range = 0.25..=4.0 by 0.05)]
+    pub curve: f32,
+    /// Maximum albedo darkening at full wetness (0.55 = albedo drops to 45%).
+    #[egui_probe(range = 0.0..=0.9 by 0.01)]
+    pub darkening: f32,
+    /// Warm/brown shift at full wetness (0 = neutral darkening).
+    #[egui_probe(range = 0.0..=1.0 by 0.01)]
+    pub tint_amount: f32,
+    /// Perceptual roughness target at full wetness.
+    #[egui_probe(range = 0.03..=1.0 by 0.01)]
+    pub wet_roughness: f32,
+    /// Procedural micro-noise variation of roughness/wetness.
+    #[egui_probe(range = 0.0..=0.5 by 0.01)]
+    pub roughness_noise: f32,
+    /// Clearcoat (water film) strength at full wetness.
+    #[egui_probe(range = 0.0..=1.0 by 0.01)]
+    pub clearcoat: f32,
+    /// Clearcoat perceptual roughness for the damp film.
+    #[egui_probe(range = 0.02..=0.6 by 0.01)]
+    pub clearcoat_roughness: f32,
+    /// Saturation threshold above which standing-water puddles form.
+    #[egui_probe(range = 0.0..=1.0 by 0.01)]
+    pub puddle_threshold: f32,
+    /// Softness of the puddle threshold transition in saturation units.
+    #[egui_probe(range = 0.005..=0.5 by 0.005)]
+    pub puddle_softness: f32,
+    /// Procedural noise added to the puddle threshold (breaks up the isoline).
+    #[egui_probe(range = 0.0..=0.5 by 0.01)]
+    pub puddle_noise: f32,
+    /// Maximum terrain slope `1 - normal.y` for puddles (0 = flat ground only).
+    #[egui_probe(range = 0.005..=1.0 by 0.005)]
+    pub puddle_max_slope: f32,
+    /// Perceptual roughness of standing-water puddles (glossy).
+    #[egui_probe(range = 0.02..=0.5 by 0.01)]
+    pub puddle_roughness: f32,
+    /// How strongly wetness flattens the normal-map detail toward the geometric normal.
+    #[egui_probe(range = 0.0..=1.0 by 0.01)]
+    pub normal_flatten: f32,
+    /// Procedural noise spatial frequency (cycles per metre).
+    #[egui_probe(range = 0.05..=20.0 by 0.05)]
+    pub noise_scale: f32,
+    /// Strength of procedural micro-variation in wetness/roughness.
+    #[egui_probe(range = 0.0..=1.0 by 0.01)]
+    pub noise_amount: f32,
+}
+
+impl Default for SoilVisualParameters {
+    fn default() -> Self {
+        Self {
+            strength: 1.0,
+            dry_ref: 0.15,
+            wet_ref: 0.95,
+            curve: 1.0,
+            darkening: 0.55,
+            tint_amount: 0.35,
+            wet_roughness: 0.55,
+            roughness_noise: 0.12,
+            clearcoat: 0.20,
+            clearcoat_roughness: 0.35,
+            puddle_threshold: 0.82,
+            puddle_softness: 0.06,
+            puddle_noise: 0.06,
+            puddle_max_slope: 0.18,
+            puddle_roughness: 0.18,
+            normal_flatten: 0.50,
+            noise_scale: 1.5,
+            noise_amount: 0.45,
+        }
+    }
+}
+
 #[derive(EguiProbe, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GroundParameters {
@@ -87,6 +175,9 @@ pub struct GroundParameters {
     /// Soil porosity (m³ water / m³ soil at saturation); must be > 0.
     #[egui_probe(range = 0.05..=0.8 by 0.01)]
     pub soil_porosity: f32,
+    /// Wet-soil PBR appearance tunables (F4).
+    #[egui_probe(name = "Soil Visual")]
+    pub visual: SoilVisualParameters,
 }
 
 impl Default for GroundParameters {
@@ -95,6 +186,7 @@ impl Default for GroundParameters {
             soil_water: DiffusionParameters::default(),
             soil_depth: 2.0,
             soil_porosity: 0.4,
+            visual: SoilVisualParameters::default(),
         }
     }
 }

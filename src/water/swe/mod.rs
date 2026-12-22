@@ -23,8 +23,7 @@ use crate::parameters;
 use crate::terrain;
 
 use super::surface::{
-    WaterSurfaceMaterial, WaterSurfaceUniform, build_surface_image, refresh_surface_uniform,
-    spawn_surface_plane,
+    WaterSurfaceMaterial, WaterSurfaceUniform, refresh_surface_uniform, spawn_surface_plane,
 };
 use physics::{SweState, H_DRY, RENDER_MIN_DEPTH};
 
@@ -71,7 +70,6 @@ pub fn setup_swe(
     world: Res<domain::WorldConfig>,
     params: Res<parameters::GeneralParameters>,
     mut field_vis_gpu: ResMut<gpu::FieldVisGpuData>,
-    mut images: ResMut<Assets<Image>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<WaterSurfaceMaterial>>,
     mut swe_gpu: ResMut<SweGpu>,
@@ -153,8 +151,9 @@ pub fn setup_swe(
     field_vis_gpu.swe_surface.width = nx as u32;
     field_vis_gpu.swe_surface.height = ny as u32;
 
-    // SWE preview surface texture (Rgba32Float, SWE grid resolution) and plane.
-    let surface_image = images.add(build_surface_image(nx as u32, ny as u32));
+    // SWE preview surface texture (Rgba32Float, SWE grid resolution), allocated in
+    // `setup_terrain` so the terrain material can bind it for its underwater mask.
+    let surface_image = terrain_assets.swe_surface_image.clone();
     field_vis_gpu.swe_surface_image = surface_image.clone();
 
     let subdiv = nx.saturating_sub(1).min(511) as u32;

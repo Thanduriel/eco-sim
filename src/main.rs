@@ -113,6 +113,7 @@ fn main() {
         )
         .add_systems(Update, player_inputs::vis_fields_system)
         .add_systems(Update, terrain::field_vis_refresh_system)
+        .add_systems(Update, terrain::soil_visual_refresh_system)
         .add_systems(Update, hud::hud_system)
         .add_systems(Startup, cap_fixed_catchup)
         .add_systems(Update, player_inputs::general_actions_system)

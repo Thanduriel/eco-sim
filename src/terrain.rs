@@ -12,7 +12,7 @@ use bevy::render::render_resource::{
 use bevy::shader::ShaderRef;
 use bevy::tasks::{ComputeTaskPool, ParallelSliceMut};
 
-use crate::{color_map, domain, gpu};
+use crate::{color_map, domain, gpu, parameters};
 use noise::utils::{NoiseMap, NoiseMapBuilder};
 
 #[derive(Component)]
@@ -31,8 +31,14 @@ pub struct TerrainAssets {
     /// Rgba32Float texture holding the per-cell water surface stream
     /// `[surface_height, depth, coverage, flow_speed]` (water rendering; GPU-only copies).
     pub water_surface_image: Handle<Image>,
+    /// Same `Rgba32Float` surface-stream layout at the SWE grid resolution (shared with
+    /// the SWE preview plane and the terrain shader's underwater mask).
+    pub swe_surface_image: Handle<Image>,
     /// Tileable procedural water detail map (RG normal, B foam, A caustics).
     pub water_detail_image: Handle<Image>,
+    /// `R32Float` soil-moisture saturation texture (GPU-only copies every frame; feeds
+    /// the wet-soil PBR effect independently of the F1/F2/F3 overlay).
+    pub soil_moisture_image: Handle<Image>,
 }
 
 /// Whether a field is defined on grid *vertices* (point values, interpolated smoothly
@@ -94,6 +100,77 @@ pub struct FieldVisUniform {
     _pad: u32,
 }
 
+/// GPU uniform for the wet-soil PBR effect. Must match `SoilVisualUniform` in
+/// `shaders/field_vis.wesl` (24 f32 = 96 bytes, 16-byte multiple).
+#[derive(Clone, Copy, Default, Debug, PartialEq, ShaderType)]
+#[repr(C)]
+pub struct SoilVisualUniform {
+    pub strength: f32,
+    pub dry_ref: f32,
+    pub wet_ref: f32,
+    pub curve: f32,
+    pub darkening: f32,
+    pub tint_amount: f32,
+    pub wet_roughness: f32,
+    pub roughness_noise: f32,
+    pub clearcoat: f32,
+    pub clearcoat_roughness: f32,
+    pub puddle_threshold: f32,
+    pub puddle_softness: f32,
+    pub puddle_noise: f32,
+    pub puddle_max_slope: f32,
+    pub puddle_roughness: f32,
+    pub normal_flatten: f32,
+    pub noise_scale: f32,
+    pub noise_amount: f32,
+    /// Soil field resolution along one axis (texels).
+    pub field_size: f32,
+    /// World extent along one axis (metres).
+    pub domain_size: f32,
+    /// SPH water surface texture resolution along one axis (texels).
+    pub sph_surface_size: f32,
+    /// SWE water surface texture resolution along one axis (texels).
+    pub swe_surface_size: f32,
+    pub _pad2: f32,
+    pub _pad3: f32,
+}
+
+impl SoilVisualUniform {
+    pub fn from_params(
+        p: &parameters::SoilVisualParameters,
+        field_size: f32,
+        domain_size: f32,
+        sph_surface_size: f32,
+        swe_surface_size: f32,
+    ) -> Self {
+        Self {
+            strength: p.strength,
+            dry_ref: p.dry_ref,
+            wet_ref: p.wet_ref,
+            curve: p.curve,
+            darkening: p.darkening,
+            tint_amount: p.tint_amount,
+            wet_roughness: p.wet_roughness,
+            roughness_noise: p.roughness_noise,
+            clearcoat: p.clearcoat,
+            clearcoat_roughness: p.clearcoat_roughness,
+            puddle_threshold: p.puddle_threshold,
+            puddle_softness: p.puddle_softness,
+            puddle_noise: p.puddle_noise,
+            puddle_max_slope: p.puddle_max_slope,
+            puddle_roughness: p.puddle_roughness,
+            normal_flatten: p.normal_flatten,
+            noise_scale: p.noise_scale,
+            noise_amount: p.noise_amount,
+            field_size,
+            domain_size,
+            sph_surface_size,
+            swe_surface_size,
+            ..default()
+        }
+    }
+}
+
 #[derive(Asset, AsBindGroup, TypePath, Clone, Debug, Default)]
 pub struct FieldVisExtension {
     #[uniform(100)]
@@ -104,6 +181,27 @@ pub struct FieldVisExtension {
     #[texture(103)]
     #[sampler(104)]
     pub color_lut: Option<Handle<Image>>,
+    /// `R32Float` soil saturation texture (always updated from the sim output).
+    #[texture(105)]
+    #[sampler(106)]
+    pub soil_moisture: Option<Handle<Image>>,
+    /// Wet-soil PBR tunables + soil field geometry.
+    #[uniform(107)]
+    pub soil_visual: SoilVisualUniform,
+    /// Shared tileable procedural detail map (B channel = fbm noise) used by the wet-soil
+    /// micro-variation and puddle masks.
+    #[texture(108)]
+    #[sampler(109)]
+    pub detail_texture: Option<Handle<Image>>,
+    /// SPH water surface stream `[surface, depth, coverage, flow_speed]` (for the
+    /// underwater mask that disables wet-soil specular gloss below water).
+    #[texture(110)]
+    #[sampler(111)]
+    pub sph_surface_texture: Option<Handle<Image>>,
+    /// SWE water surface stream `[surface, depth, coverage, flow_speed]`.
+    #[texture(112)]
+    #[sampler(113)]
+    pub swe_surface_texture: Option<Handle<Image>>,
 }
 
 pub type TerrainMaterial = ExtendedMaterial<StandardMaterial, FieldVisExtension>;
@@ -265,6 +363,10 @@ pub fn generate_terrain_mesh(height_map: &domain::Field<f32>) -> Mesh {
     //mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
     mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, vertex_colors);
 
+    // Recompute the vertex normals from the displaced positions: the plane mesh's
+    // normals were all +Y before the heightmap displacement. Tangents must come after
+    // the normals (they are derived from them).
+    mesh.compute_normals();
     let _ = mesh.generate_tangents();
 
     mesh
@@ -349,8 +451,10 @@ pub fn setup_terrain(
     mut materials: ResMut<Assets<TerrainMaterial>>,
     mut images: ResMut<Assets<Image>>,
     mut terrain_assets: ResMut<TerrainAssets>,
+    mut field_vis_gpu: ResMut<gpu::FieldVisGpuData>,
     asset_server: Res<AssetServer>,
     world: Res<domain::WorldConfig>,
+    params: Res<parameters::GeneralParameters>,
 ) {
     let repeated = |settings: &mut ImageLoaderSettings| {
         settings.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
@@ -397,6 +501,10 @@ pub fn setup_terrain(
         ior: 1.45,
         perceptual_roughness: 0.7294,
         reflectance: 0.1, // in the blender material specular ior is set to 0.5 but his may be a different property
+        // Nonzero so Bevy compiles the clearcoat lighting path into the material shader;
+        // `field_vis.wesl` overrides the per-pixel clearcoat from soil wetness.
+        clearcoat: 1.0,
+        clearcoat_perceptual_roughness: 0.16,
         // texture is designed for 2m x 2m but the checkerboard is very visible so we do 4x4 instead
         uv_transform: bevy::math::Affine2::from_scale(world.world_size() * 0.25),
         cull_mode: Some(Face::Back),
@@ -405,6 +513,7 @@ pub fn setup_terrain(
 
     let terrain_cells = world.cells_for(world.terrain_cell_size);
     let terrain = Terrain::new_world(terrain_cells, terrain_cells, world.world_size());
+    let soil_cells = world.cells_for(world.soil_cell_size);
 
     // (debug) visualize fields.
     // The active field is stored as `R32Float` texels (`[value]`, value in the red
@@ -430,6 +539,11 @@ pub fn setup_terrain(
 
     // Phase 3: water surface texture (256x256 = the splat cell grid; 0.25 m cells).
     terrain_assets.water_surface_image = images.add(crate::water::surface::build_surface_image(256, 256));
+    // SWE preview surface texture at the SWE grid resolution (shared with `setup_swe`).
+    let swe_res = world.swe_resolution.max(1) as u32;
+    terrain_assets.swe_surface_image =
+        images.add(crate::water::surface::build_surface_image(swe_res, swe_res));
+    field_vis_gpu.swe_surface_image = terrain_assets.swe_surface_image.clone();
 
     // Procedural tileable water detail map (normal xy / foam noise / caustics).
     terrain_assets.water_detail_image =
@@ -437,6 +551,16 @@ pub fn setup_terrain(
 
     // Colormap LUT sampled by the shader (linear space to match `color_map::ColorMap`).
     terrain_assets.color_lut_image = images.add(build_field_color_lut());
+
+    // Soil-moisture saturation texture for the wet-soil PBR effect. Initialized on the
+    // CPU to the initial `Surface::soil_moisture` value so the very first frame is valid;
+    // from the first sim tick onward the render-world copy overwrites it GPU-side.
+    let initial_soil_moisture = world.initial_soil_moisture;
+    terrain_assets.soil_moisture_image = images.add(build_soil_moisture_image(
+        soil_cells as u32,
+        initial_soil_moisture,
+    ));
+    field_vis_gpu.soil_moisture_image = terrain_assets.soil_moisture_image.clone();
 
     let terrain_material = TerrainMaterial {
         base: ground_material,
@@ -452,12 +576,22 @@ pub fn setup_terrain(
             },
             field_texture: Some(terrain_assets.field_vis_image.clone()),
             color_lut: Some(terrain_assets.color_lut_image.clone()),
+            soil_moisture: Some(terrain_assets.soil_moisture_image.clone()),
+            soil_visual: SoilVisualUniform::from_params(
+                &params.ground.visual,
+                soil_cells as f32,
+                world.size_f32(),
+                256.0,
+                world.swe_resolution as f32,
+            ),
+            detail_texture: Some(terrain_assets.water_detail_image.clone()),
+            sph_surface_texture: Some(terrain_assets.water_surface_image.clone()),
+            swe_surface_texture: Some(terrain_assets.swe_surface_image.clone()),
         },
     };
     terrain_assets.terrain_material = materials.add(terrain_material);
 
     let veg_cells = world.cells_for(world.veg_cell_size);
-    let soil_cells = world.cells_for(world.soil_cell_size);
     commands.spawn((
         Mesh3d(meshes.add(generate_terrain_mesh(&terrain.height_map))),
         MeshMaterial3d(terrain_assets.terrain_material.clone()),
@@ -472,10 +606,32 @@ pub fn setup_terrain(
             soil_moisture: domain::Field::from_cells(
                 glam::usizevec2(soil_cells, soil_cells),
                 world.world_size(),
-                0.5,
+                initial_soil_moisture,
             ),
         },
     ));
+}
+
+/// Builds the `R32Float` soil-moisture texture (one saturation value per texel),
+/// initialized to a uniform value on the CPU.
+fn build_soil_moisture_image(size: u32, initial: f32) -> Image {
+    let mut data = Vec::with_capacity((size * size * 4) as usize);
+    for _ in 0..size * size {
+        data.extend_from_slice(&initial.to_le_bytes());
+    }
+    let mut image = Image::new(
+        Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        data,
+        TextureFormat::R32Float,
+        RenderAssetUsages::RENDER_WORLD | RenderAssetUsages::MAIN_WORLD,
+    );
+    image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor::nearest());
+    image
 }
 
 /// Builds the 256 x 1 linear-space colormap LUT used by the field visualization shader.
@@ -664,4 +820,35 @@ pub fn field_vis_refresh_system(
         &surface,
         field_vis_gpu.as_deref_mut(),
     );
+}
+
+/// Copies the F4 wet-soil tunables and soil field geometry into the terrain material
+/// uniform whenever they change. Compares before taking a mutable handle so idle frames
+/// do not mark the material asset modified (which would re-extract it every frame).
+pub fn soil_visual_refresh_system(
+    params: Res<parameters::GeneralParameters>,
+    surface_query: Query<&Surface>,
+    terrain_assets: Res<TerrainAssets>,
+    world: Res<domain::WorldConfig>,
+    mut materials: ResMut<Assets<TerrainMaterial>>,
+) {
+    let Ok(surface) = surface_query.single() else {
+        return;
+    };
+    let next = SoilVisualUniform::from_params(
+        &params.ground.visual,
+        surface.soil_moisture.size.x as f32,
+        surface.soil_moisture.world_size.x,
+        256.0,
+        world.swe_resolution as f32,
+    );
+    let handle = &terrain_assets.terrain_material;
+    if let Some(material) = materials.get(handle) {
+        if material.extension.soil_visual == next {
+            return;
+        }
+    }
+    if let Some(mut material) = materials.get_mut(handle) {
+        material.extension.soil_visual = next;
+    }
 }

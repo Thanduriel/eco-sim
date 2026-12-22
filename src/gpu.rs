@@ -205,6 +205,9 @@ pub struct FieldVisGpuData {
     /// Whether the visualization currently displays data from a GPU buffer; the copy is
     /// skipped when false (e.g. when a CPU-resident field is shown instead).
     pub active: bool,
+    /// Dedicated soil-moisture saturation texture (R32Float) feeding the wet-soil PBR
+    /// effect; copied from `soil` every frame regardless of the F1/F2/F3 overlay state.
+    pub soil_moisture_image: Handle<bevy::image::Image>,
     /// Phase 3: per-cell water surface stream `[surface_height, depth, 0, 0]` (texels), copied
     /// into `surface_image` every frame regardless of the F1/F3/F5 field selection.
     pub surface: VisBuffer,
@@ -240,6 +243,7 @@ impl Default for FieldVisGpuData {
             source: FieldVisSource::default(),
             image: Handle::default(),
             active: false,
+            soil_moisture_image: Handle::default(),
             surface: VisBuffer::default(),
             surface_image: Handle::default(),
             swe_surface: VisBuffer::default(),
@@ -265,6 +269,49 @@ fn copy_rgba_surface(
     }
     let Some(buffer) = &src.buffer else { return };
     let bytes_per_row = (src.width * core::mem::size_of::<f32>() as u32 * 4).max(256);
+    let mut encoder = render_device.create_command_encoder(&CommandEncoderDescriptor {
+        label: Some(label),
+    });
+    encoder.copy_buffer_to_texture(
+        TexelCopyBufferInfo {
+            buffer,
+            layout: TexelCopyBufferLayout {
+                offset: src.offset,
+                bytes_per_row: Some(bytes_per_row),
+                rows_per_image: None,
+            },
+        },
+        TexelCopyTextureInfo {
+            texture: &image.texture,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+            aspect: TextureAspect::All,
+        },
+        Extent3d {
+            width: src.width,
+            height: src.height,
+            depth_or_array_layers: 1,
+        },
+    );
+    render_queue.submit(Some(encoder.finish()));
+}
+
+/// Copies a single-channel `R32Float` texel stream into an `R32Float` texture (GPU-only).
+fn copy_r32_surface(
+    render_device: &RenderDevice,
+    render_queue: &RenderQueue,
+    src: &VisBuffer,
+    image: &GpuImage,
+    label: &str,
+) {
+    if image.texture_descriptor.format != TextureFormat::R32Float
+        || src.width == 0
+        || src.height == 0
+    {
+        return;
+    }
+    let Some(buffer) = &src.buffer else { return };
+    let bytes_per_row = (src.width * core::mem::size_of::<f32>() as u32).max(256);
     let mut encoder = render_device.create_command_encoder(&CommandEncoderDescriptor {
         label: Some(label),
     });
@@ -327,6 +374,18 @@ fn copy_field_vis_to_texture(
         );
     }
 
+    // Wet-soil PBR moisture texture: always updated from the published soil texels,
+    // independently of the F1/F2/F3 overlay selection.
+    if let Some(moisture_image) = images.get(&data.soil_moisture_image) {
+        copy_r32_surface(
+            &render_device,
+            &render_queue,
+            &data.soil,
+            moisture_image,
+            "soil_moisture_to_texture",
+        );
+    }
+
     // Field-vis stream (F1/F3/F5 overlay), gated by the overlay state.
     if !data.active {
         return;
@@ -335,42 +394,15 @@ fn copy_field_vis_to_texture(
         FieldVisSource::Soil => &data.soil,
         FieldVisSource::Water => &data.water,
     };
-    if src.width == 0 || src.height == 0 {
-        return;
+    if let Some(gpu_image) = images.get(&data.image) {
+        copy_r32_surface(
+            &render_device,
+            &render_queue,
+            src,
+            gpu_image,
+            "field_vis_tick_to_texture",
+        );
     }
-    let Some(buffer) = &src.buffer else { return };
-    let Some(gpu_image) = images.get(&data.image) else { return };
-    if gpu_image.texture_descriptor.format != TextureFormat::R32Float {
-        return;
-    }
-    // 1 f32 per texel.
-    let bytes_per_row = (src.width * core::mem::size_of::<f32>() as u32).max(256);
-    let mut encoder = render_device.create_command_encoder(&CommandEncoderDescriptor {
-        label: Some("field_vis_tick_to_texture"),
-    });
-    encoder.copy_buffer_to_texture(
-        TexelCopyBufferInfo {
-            buffer,
-            layout: TexelCopyBufferLayout {
-                offset: src.offset,
-                bytes_per_row: Some(bytes_per_row),
-                rows_per_image: None,
-            },
-        },
-        TexelCopyTextureInfo {
-            texture: &gpu_image.texture,
-            mip_level: 0,
-            origin: Origin3d::ZERO,
-            aspect: TextureAspect::All,
-        },
-        Extent3d {
-            width: src.width,
-            height: src.height,
-            depth_or_array_layers: 1,
-        },
-    );
-    let command_buffer = encoder.finish();
-    render_queue.submit(Some(command_buffer));
 }
 
 /// Phase 4: mirror the sim's current particle position buffer (cubecl, `[x,y,z,0]` per
